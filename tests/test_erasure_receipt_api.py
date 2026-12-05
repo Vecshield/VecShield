@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from vecshield_platform.api import StoreRegistry, create_app  # noqa: E402
 from vecshield_platform.compliance import AuditLog  # noqa: E402
+from vecshield_platform.history import ScanHistory  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +42,7 @@ def subject_store(tmp_path):
 def client(subject_store):
     reg = StoreRegistry()
     reg.register("docs", "chroma", path=subject_store)
-    app = create_app(reg, audit_log=AuditLog())
+    app = create_app(reg, audit_log=AuditLog(), scan_history=ScanHistory())
     return TestClient(app)
 
 

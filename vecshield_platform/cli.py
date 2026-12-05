@@ -1615,6 +1615,7 @@ def dsar_cmd(subject, config_path, store_filter, execute, no_verify, out_path) -
     """
     from vecshield_platform.api.config_store import ConfigStore
     from vecshield_platform.compliance.dsar import create_dsar, execute_dsar, scan_all_stores
+    from vecshield_platform.compliance.erasure import StandaloneErasureRecord
 
     config = ConfigStore(path=config_path)
     registry = config.build_registry()
@@ -1675,7 +1676,8 @@ def dsar_cmd(subject, config_path, store_filter, execute, no_verify, out_path) -
     from vecshield_platform.execution import ExecutionError
 
     try:
-        execute_dsar(dsar, registry, store_ids=store_ids, verify=not no_verify)
+        execute_dsar(dsar, registry, erasure_record=StandaloneErasureRecord(),
+                     actor="cli", store_ids=store_ids, verify=not no_verify)
     except ExecutionError as e:
         console.print(f"[error]Erasure refused:[/] {escape(str(e))}")
         sys.exit(1)

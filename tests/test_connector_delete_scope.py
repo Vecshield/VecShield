@@ -200,6 +200,7 @@ def test_receipt_states_whether_file_objects_were_deleted(tmp_path, monkeypatch)
     from vecshield_platform.api import StoreRegistry, create_app
     from vecshield_platform.compliance import AuditLog
     from vecshield_platform.connectors.chroma import ChromaConnector
+    from vecshield_platform.history import ScanHistory
 
     monkeypatch.setenv("VECSHIELD_SAFE_MODE", "0")
     path = str(tmp_path / "chroma")
@@ -212,7 +213,7 @@ def test_receipt_states_whether_file_objects_were_deleted(tmp_path, monkeypatch)
     reg = StoreRegistry()
     reg.register("docs", "chroma", path=path)
     log = AuditLog()
-    app = create_app(reg, audit_log=log, serve_ui=False)
+    app = create_app(reg, audit_log=log, scan_history=ScanHistory(), serve_ui=False)
     try:
         r = TestClient(app).post("/stores/docs/erasure/execute",
                                  json={"subject": "jane@example.com"})
