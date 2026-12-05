@@ -837,8 +837,9 @@ def build_erasure_receipt(
                              if verification else False,
         "limitations": limitations,
         "method_note": method_note,
-        # Rows removed from the subject index, when one is in use. None means
-        # no index was consulted; 0 means one was and held nothing.
+        # Rows removed from the subject index for this store, when one is in
+        # use. None means no index was consulted; 0 means one was and held
+        # nothing for this store.
         "index_rows_removed": index_rows_removed,
         "establishes": ("What this store returned when asked three ways. It does not "
                         "establish that a regulatory obligation is satisfied, and it "

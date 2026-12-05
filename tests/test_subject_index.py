@@ -212,8 +212,27 @@ def test_stats_carry_no_subject_detail(indexed):
 
 def test_forgetting_a_subject_removes_their_rows(indexed):
     history, _ = indexed
-    assert history.forget_subject(candidate_keys(SUBJECT, SALT)) == 1
+    assert history.forget_subject(candidate_keys(SUBJECT, SALT), store_id="s1") == 1
     assert history.lookup_subject(candidate_keys(SUBJECT, SALT)) == []
+
+
+def test_forgetting_a_subject_in_one_store_keeps_their_rows_in_another(indexed):
+    """An erasure covers one store; the other store's chunks are still there."""
+    history, _ = indexed
+    chunk, result = classified(f"CRM note: call back {SUBJECT}")
+    history.record_subject_locations(
+        locations_from_chunk(chunk, result, store_id="s2", salt=SALT),
+        scan_id="scan-2", coverage_complete=True)
+
+    assert history.forget_subject(candidate_keys(SUBJECT, SALT), store_id="s1") == 1
+
+    rows = history.lookup_subject(candidate_keys(SUBJECT, SALT))
+    assert [r["store_id"] for r in rows] == ["s2"]
+
+
+def test_forgetting_needs_a_store():
+    with pytest.raises(TypeError):
+        ScanHistory().forget_subject(candidate_keys(SUBJECT, SALT))  # type: ignore[call-arg]
 
 
 def test_deregistering_a_store_drops_its_rows(indexed):

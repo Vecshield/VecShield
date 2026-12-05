@@ -83,6 +83,31 @@ def test_erasing_a_subject_removes_their_index_rows(client, monkeypatch):
     assert client.get("/admin/subject-index").json()["locations"] == 0
 
 
+def test_erasing_from_one_store_keeps_the_subjects_rows_for_another(store_path, tmp_path,
+                                                                    monkeypatch):
+    """Maya is in two stores and is erased from one: the index must still say
+    where the rest of her data is."""
+    import chromadb
+
+    monkeypatch.setenv("VECSHIELD_SAFE_MODE", "0")
+    crm_path = str(tmp_path / "crm")
+    chromadb.PersistentClient(path=crm_path).create_collection("notes").add(
+        ids=["n1"], documents=[f"CRM note: call back {SUBJECT} on Monday."],
+        embeddings=[[0.3, 0.4]], metadatas=[{"tenant_id": "acme"}])
+    reg = StoreRegistry()
+    reg.register("docs", "chroma", path=store_path)
+    reg.register("crm", "chroma", path=crm_path)
+    client = TestClient(create_app(reg, audit_log=AuditLog(), scan_history=ScanHistory()))
+    client.post("/stores/docs/scan")
+    client.post("/stores/crm/scan")
+
+    r = client.post("/stores/docs/erasure/execute", json={"subject": SUBJECT})
+
+    assert r.json()["receipt"]["index_rows_removed"] == 2
+    stores = client.get("/admin/subject-index").json()["stores"]
+    assert [(s["store_id"], s["locations"]) for s in stores] == [("crm", 1)]
+
+
 def test_the_removal_count_is_inside_the_receipt_hash(client):
     from vecshield_platform.compliance import build_erasure_receipt, ErasureExecution
 

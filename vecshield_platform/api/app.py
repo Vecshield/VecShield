@@ -2281,16 +2281,18 @@ def create_app(
             # The receipt is the durable record of what was verified. It goes
             # into the hash-chained log so it cannot be edited after the fact,
             # and it carries its own limitations rather than implying none.
-            # The subject's index rows go with their data. An index that
-            # outlived the chunks it pointed at would be a standing record
-            # that this particular person asked to be forgotten. Done before
+            # The subject's index rows for this store go with their data. An
+            # index that outlived the chunks it pointed at would be a standing
+            # record that this particular person asked to be forgotten. Rows
+            # for other stores stay: their chunks were not erased. Done before
             # the receipt is built so the count is inside its hash rather
             # than added to a document already sealed.
             forgotten = None
             if hist is not None and execution.verified:
                 from vecshield_platform.subject_index import candidate_keys
                 forgotten = hist.forget_subject(
-                    candidate_keys(req.subject, hist.subject_salt()))
+                    candidate_keys(req.subject, hist.subject_salt()),
+                    store_id=store_id)
             # The receipt names the subject by its audit key (F3), so the
             # sealed copy in the chain never holds the raw identifier.
             import dataclasses as _dc

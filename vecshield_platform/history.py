@@ -1403,20 +1403,26 @@ class ScanHistory:
         return [{**dict(r), "coverage_complete": bool(r["coverage_complete"])}
                 for r in rows]
 
-    def forget_subject(self, subject_keys) -> int:
-        """Remove a subject's rows.
+    def forget_subject(self, subject_keys, *, store_id: str) -> int:
+        """Remove a subject's rows for one store.
 
-        Called when their data is erased: an index that outlived the chunks it
-        pointed at would be a standing record that a particular person once
-        asked to be forgotten.
+        Called when their data is erased from that store: an index that
+        outlived the chunks it pointed at would be a standing record that a
+        particular person once asked to be forgotten.
+
+        Only ``store_id``'s rows go. An erasure covers one store, and the
+        subject's rows for any other store still point at chunks that are
+        there; dropping them would hide where the rest of the subject's data
+        lives from the next request about them.
         """
         keys = [k for k in (subject_keys or []) if k]
         if not keys:
             return 0
         with self._lock, self._conn:
             cur = self._conn.execute(
-                f"DELETE FROM subject_index WHERE subject_key IN ({','.join('?' * len(keys))})",
-                keys)
+                "DELETE FROM subject_index WHERE store_id = ? AND "
+                f"subject_key IN ({','.join('?' * len(keys))})",
+                [store_id, *keys])
             return cur.rowcount or 0
 
     def forget_store_subjects(self, store_id: str) -> int:

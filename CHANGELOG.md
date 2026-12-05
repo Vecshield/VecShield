@@ -101,6 +101,11 @@ Changes to the detection engine specifically are also tracked in
 
 ### Fixed
 
+- Erasing a subject from one store no longer drops their subject-index rows
+  for every other store. Only the erased store's rows go, once its erasure is
+  verified; the rest still point at data that is there. The receipt's
+  `index_rows_removed` counts that store's rows. See
+  [ADR 0006](docs/adr/0006-erasure-scope-and-receipts.md).
 - The README now works as the PyPI project page: the logo and links are
   absolute URLs, which PyPI needs. It also says that `vecshield[nlp]` needs a
   spaCy model installed separately. Without one, `check_text()` and

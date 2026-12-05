@@ -81,6 +81,7 @@ result is not a compliance determination.**
 | [ADR 0003](adr/0003-secret-reference-allowlist.md) | Secret-reference allowlist. |
 | [ADR 0004](adr/0004-totp-mfa.md) | Two-step sign-in (TOTP) for local accounts. |
 | [ADR 0005](adr/0005-layered-injection-detection.md) | Layered injection detection, with an optional pinned classifier. |
+| [ADR 0006](adr/0006-erasure-scope-and-receipts.md) | An erasure covers one store, and so does forgetting. |
 | [Brand](brand/README.md) | The mark, the palette, and the rules the console's tests enforce. |
 
 ## Contributing
