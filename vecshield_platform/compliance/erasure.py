@@ -312,8 +312,12 @@ class ErasurePlan:
 
 @dataclass
 class ErasureExecution:
-    """Result of executing an ErasurePlan via delete_chunks()."""
-    subject: str
+    """Result of executing an ErasurePlan via delete_chunks().
+
+    ``subject`` is the identifier erased, or, in the copy a receipt is built
+    from, the subject's audit key (None when there is no deployment key).
+    """
+    subject: Optional[str]
     executed_at: str
     deleted: dict[str, int] = field(default_factory=dict)   # collection -> count
     errors: dict[str, str] = field(default_factory=dict)    # collection -> error
@@ -791,6 +795,8 @@ def build_erasure_receipt(
     store_kind: str = "",
     scope: Optional[list[str]] = None,
     index_rows_removed: Optional[int] = None,
+    connector_notes: Optional[dict] = None,
+    extra_limitations: Optional[list[str]] = None,
 ) -> dict:
     """Build a durable record of what was erased and how it was verified.
 
@@ -798,6 +804,10 @@ def build_erasure_receipt(
     certificate of compliance, it does not assert that an obligation is met,
     and it carries its own limitations rather than leaving them in a log
     somewhere else. Where a store only soft-deletes, the receipt says so.
+
+    ``connector_notes`` is what the connector did beyond deleting chunks (F6);
+    its ``limitation``, if any, is also listed under ``limitations`` so a
+    reader of the receipt alone sees it. Both are inside the hash.
 
     Pure: returns JSON scalars only, so a caller can hand it straight to the
     hash-chained audit log, whose digest sorts keys and must stay stable.
@@ -807,6 +817,9 @@ def build_erasure_receipt(
     if verification is not None:
         limitations.extend(verification.method_limitations)
         limitations.extend(verification.remaining.limitations)
+    limitations.extend(extra_limitations or [])
+    if connector_notes and connector_notes.get("limitation"):
+        limitations.append(connector_notes["limitation"])
 
     if verification is None:
         outcome, method_note = "unverified", "No verification was run after deletion."
@@ -846,6 +859,240 @@ def build_erasure_receipt(
                         "does not cover backups, snapshots, or copies outside this "
                         "store."),
     }
+    if connector_notes:
+        body["connector_notes"] = connector_notes
     canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
     body["receipt_hash"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return body
+
+
+# ------------------------------------------------------------------ #
+# Erasing a subject from one store                                     #
+# ------------------------------------------------------------------ #
+
+#: The limitation a receipt carries when nothing durable recorded the erasure.
+STANDALONE_RECEIPT_LIMITATION = (
+    "Produced outside a VecShield deployment: the subject is not recorded, "
+    "and the receipt is not sealed in an audit chain."
+)
+
+
+class IntentNotRecorded(RuntimeError):
+    """The erasure's intent could not be written, so nothing was deleted."""
+
+
+class CompletionNotRecorded(RuntimeError):
+    """The erasure happened, but an entry recording it could not be written."""
+
+
+class ErasureRecord:
+    """Where an erasure is recorded: the deployment's state, or nowhere.
+
+    The seam between erasing a subject and the state a deployment keeps about
+    it. :class:`DeploymentErasureRecord` writes to the hash-chained audit log
+    and the subject index; :class:`StandaloneErasureRecord` keeps nothing, for
+    an erasure run with no deployment behind it.
+    """
+
+    #: Whether receipts are sealed in a hash-chained log.
+    sealed: bool = False
+
+    def subject_key(self, subject: str) -> Optional[str]:
+        """The subject's audit key, or None when there is no deployment key."""
+        raise NotImplementedError
+
+    def append(self, actor: str, action: str, target: str, details: dict) -> None:
+        """Write one audit entry. Raises when the entry cannot be written."""
+        raise NotImplementedError
+
+    def forget(self, subject: str, store: str) -> Optional[int]:
+        """Drop the subject's subject-index rows for ``store``.
+
+        Returns how many went, or None when there is no index.
+        """
+        raise NotImplementedError
+
+
+class DeploymentErasureRecord(ErasureRecord):
+    """A deployment's audit log, subject key and subject index."""
+
+    sealed = True
+
+    def __init__(self, audit_log: Any, history: Any) -> None:
+        if history is None:
+            raise ValueError("a deployment erasure record needs the scan history: "
+                             "it holds the subject key and the subject index")
+        self._log = audit_log
+        self._history = history
+
+    def subject_key(self, subject: str) -> Optional[str]:
+        from vecshield_platform.subject_index import audit_subject_key
+        return audit_subject_key(subject, self._history.subject_salt())
+
+    def append(self, actor: str, action: str, target: str, details: dict) -> None:
+        self._log.append(actor, action, target, details)
+
+    def forget(self, subject: str, store: str) -> Optional[int]:
+        from vecshield_platform.subject_index import candidate_keys
+        return self._history.forget_subject(
+            candidate_keys(subject, self._history.subject_salt()), store_id=store)
+
+
+class StandaloneErasureRecord(ErasureRecord):
+    """No audit log, no deployment key, no subject index (ADR 0006).
+
+    Receipts do not name the subject: one holding the identifier would itself
+    be a record of the person, and a key made with a salt nobody keeps could
+    never be checked.
+    """
+
+    def subject_key(self, subject: str) -> Optional[str]:
+        return None
+
+    def append(self, actor: str, action: str, target: str, details: dict) -> None:
+        return None
+
+    def forget(self, subject: str, store: str) -> Optional[int]:
+        return None
+
+
+@dataclass
+class ErasureOutcome:
+    """What erasing a subject from one store did.
+
+    ``execution`` and ``receipt`` are None when nothing matched, so nothing was
+    deleted and no receipt was sealed.
+    """
+    store: str
+    report: ErasureReport
+    execution: Optional[ErasureExecution] = None
+    receipt: Optional[dict] = None
+    index_rows_removed: Optional[int] = None
+    connector_notes: Optional[dict] = None
+
+    def to_dict(self) -> dict:
+        if self.execution is None:
+            complete = self.report.coverage_complete
+            return {"ok": complete, "outcome": "passed" if complete else "inconclusive",
+                    "message": ("no matches observed in the fully inspected scope"
+                                if complete else
+                                "discovery incomplete; verification inconclusive"),
+                    "total_deleted": 0, "report": self.report.to_dict()}
+        return {**self.execution.to_dict(), "receipt": self.receipt}
+
+
+def _connector_erasure_notes(connector: Connector) -> Optional[dict]:
+    """What the connector did beyond deleting chunks (F6), if it says."""
+    notes = getattr(connector, "erasure_notes", None)
+    if not callable(notes):
+        return None
+    try:
+        value = notes()
+    except Exception:  # noqa: BLE001 - a note must never fail an erasure
+        return None
+    return value if isinstance(value, dict) and value else None
+
+
+def _record_intent(record: ErasureRecord, actor: str, action: str, target: str,
+                   details: dict, *, refused: str) -> None:
+    try:
+        record.append(actor, action, target, details)
+    except Exception as e:  # noqa: BLE001
+        raise IntentNotRecorded(
+            f"the audit log could not be written ({type(e).__name__}), "
+            f"so {refused}.") from e
+
+
+def _record_done(record: ErasureRecord, actor: str, action: str, target: str,
+                 details: dict, *, completed: str) -> None:
+    try:
+        record.append(actor, action, target, details)
+    except Exception as e:  # noqa: BLE001
+        raise CompletionNotRecorded(
+            f"{completed}, but its audit entry could not be written "
+            f"({type(e).__name__}). Record it manually and check the "
+            "audit log's storage.") from e
+
+
+def erase_subject(
+    connector: Connector,
+    subject: str,
+    *,
+    store: str,
+    record: ErasureRecord,
+    actor: str,
+    verify: bool = True,
+    audit_details: Optional[dict] = None,
+) -> ErasureOutcome:
+    """Erase ``subject`` from one store, verify it, and record what happened.
+
+    In order: find the subject's chunks; record the intent; delete and verify;
+    record the execution; forget the subject's subject-index rows for this
+    store if the erasure verified; seal a receipt. A subject with no matches
+    is recorded as assessed, and nothing is deleted or sealed.
+
+    ``connector`` is open and stays the caller's to close. ``store`` names it
+    in the audit log and the receipt. ``audit_details`` is added to the intent
+    and execution entries (who authorised this, and how).
+
+    Raises, with nothing deleted, once a match is found:
+      ``execution.SafeModeRefused`` while safe mode is on;
+      ``UnsupportedCapability`` when the store cannot delete;
+      ``IntentNotRecorded`` when the intent cannot be written.
+    Raises after deleting:
+      ``CompletionNotRecorded`` when a later entry cannot be written.
+    An ``execution.ExecutionError`` raised once the intent is recorded is
+    logged as ``erasure_execution_refused`` and re-raised.
+    """
+    from vecshield_platform.execution import ExecutionError, refuse_in_safe_mode
+
+    details = dict(audit_details or {})
+    key = record.subject_key(subject)
+    keyed = {"subject_key": key} if key else {}
+
+    report = erasure_impact(connector, subject)
+    if report.chunks_to_delete == 0:
+        _record_done(record, actor, "erasure_assessed", store,
+                     {"coverage": report.coverage_status, "deleted": 0},
+                     completed="the store was assessed and nothing matched")
+        return ErasureOutcome(store=store, report=report)
+
+    # Refusals that need no intent: nothing has been attempted yet.
+    refuse_in_safe_mode("no chunk is deleted for this erasure")
+    if "delete" not in connector.capabilities():
+        raise UnsupportedCapability(
+            f"{connector.kind} does not support delete_chunks(). "
+            "Back up the store, remove chunks manually, and re-index."
+        )
+    _record_intent(record, actor, "erasure_execution_started", store,
+                   {**keyed, "chunks": report.chunks_to_delete, **details},
+                   refused="nothing was deleted")
+    try:
+        execution = execute_erasure(connector, plan_erasure(report), verify=verify)
+    except ExecutionError as e:
+        record.append(actor, "erasure_execution_refused", store, {"reason": str(e)})
+        raise
+    notes = _connector_erasure_notes(connector)
+    _record_done(record, actor, "erasure_executed", store,
+                 {**keyed, "deleted": execution.total_deleted, "ok": execution.ok,
+                  **details, **({"connector_notes": notes} if notes else {})},
+                 completed=f"{execution.total_deleted} chunk(s) were deleted")
+
+    # The subject's index rows for this store go with their data, before the
+    # receipt is built so the count is inside its hash (ADR 0006).
+    forgotten = record.forget(subject, store) if execution.verified else None
+
+    # A sealed receipt names the subject by its audit key (F3); an unsealed one
+    # does not name them at all.
+    from dataclasses import replace
+    receipt = build_erasure_receipt(
+        replace(execution, subject=key), store=store, actor=actor,
+        store_kind=connector.kind, scope=list(execution.deleted),
+        index_rows_removed=forgotten, connector_notes=notes,
+        extra_limitations=None if record.sealed else [STANDALONE_RECEIPT_LIMITATION])
+    _record_done(record, actor, "erasure_receipt", store, receipt,
+                 completed=(f"{execution.total_deleted} chunk(s) were deleted "
+                            "and the execution was logged"))
+    return ErasureOutcome(store=store, report=report, execution=execution,
+                          receipt=receipt, index_rows_removed=forgotten,
+                          connector_notes=notes)

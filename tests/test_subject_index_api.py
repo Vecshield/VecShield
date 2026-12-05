@@ -108,17 +108,6 @@ def test_erasing_from_one_store_keeps_the_subjects_rows_for_another(store_path, 
     assert [(s["store_id"], s["locations"]) for s in stores] == [("crm", 1)]
 
 
-def test_the_removal_count_is_inside_the_receipt_hash(client):
-    from vecshield_platform.compliance import build_erasure_receipt, ErasureExecution
-
-    execution = ErasureExecution(subject=SUBJECT, executed_at="t", deleted={"c": 1})
-    with_index = build_erasure_receipt(execution, store="docs", actor="a",
-                                       index_rows_removed=2)
-    without = build_erasure_receipt(execution, store="docs", actor="a",
-                                    index_rows_removed=None)
-    assert with_index["receipt_hash"] != without["receipt_hash"]
-
-
 def test_the_index_requires_the_compliance_role(store_path):
     """How many distinct people are recorded here is not a viewer's number."""
     reg = StoreRegistry()

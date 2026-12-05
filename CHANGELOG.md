@@ -78,6 +78,19 @@ Changes to the detection engine specifically are also tracked in
 
 ### Changed
 
+- Erasing a subject from one store is one module:
+  `vecshield_platform.compliance.erase_subject`. It finds the subject's chunks,
+  records the intent, deletes and verifies them, records the execution, forgets
+  the subject's index rows for that store, and seals a receipt. It records into
+  a `DeploymentErasureRecord` (audit log, subject key, subject index) or a
+  `StandaloneErasureRecord` (none of them; its receipt does not name the
+  subject, per ADR 0006). `POST /stores/{id}/erasure/execute` now goes through
+  it, and its responses are unchanged, with three exceptions:
+  - it answers `409 history not configured` on a server without scan history
+    (`vecshield serve` always has one);
+  - a store that cannot delete is refused before the intent is logged, so no
+    `erasure_execution_started` entry is left without an outcome;
+  - `separation_of_duties` is also recorded on the intent entry.
 - The `prompt_injection` check outcome records how the text was read
   (`method`, `detection_layers`, `rule_pack`, the languages with rules) and is
   partial when a surface was longer than the scan limit or ran out of scan
