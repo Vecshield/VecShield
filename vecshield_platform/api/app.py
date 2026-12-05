@@ -2182,16 +2182,6 @@ def create_app(
         # without loading NLP to say so.
         return {**report.to_dict(), "detection": detection_status()}
 
-    def _connector_erasure_notes(conn: Any) -> Optional[dict]:
-        notes = getattr(conn, "erasure_notes", None)
-        if not callable(notes):
-            return None
-        try:
-            value = notes()
-        except Exception:  # noqa: BLE001 - a note must never fail an erasure
-            return None
-        return value if isinstance(value, dict) and value else None
-
     @app.post("/stores/{store_id}/erasure/execute")
     def erasure_execute(store_id: str, req: ErasureExecuteRequest,
                         background: bool = False,
@@ -4791,6 +4781,7 @@ def create_app(
         cannot also run it, unless they hold admin or the deployment's
         separation of duties is off. The audit entry says which applied.
         """
+        from vecshield_platform.compliance.erasure import DeploymentErasureRecord
         from vecshield_platform.execution import ExecutionError
         actor = principal.subject
         if hist is None:
@@ -4838,36 +4829,25 @@ def create_app(
                         {"created_by": creator, "execution_mode": execution_mode,
                          "store_ids": req.store_ids, "actor_source": principal.source},
                         refused="nothing was deleted")
-            opened: dict[str, Any] = {}
-
-            class _RecordingRegistry:
-                """The live registry, noting each connector the DSAR opens so
-                its erasure notes (F6) can be recorded afterwards."""
-
-                def open(self, store_id: str):
-                    conn = reg().open(store_id)
-                    opened[store_id] = conn
-                    return conn
-
-                def __getattr__(self, name: str):
-                    return getattr(reg(), name)
-
+            # Each store's erasure records its own entries and sealed receipt
+            # under this DSAR's id, connector notes (F6) included.
             try:
-                execute_dsar(dsar, _RecordingRegistry(), store_ids=req.store_ids,
-                             verify=req.verify)
+                execute_dsar(dsar, reg(), erasure_record=DeploymentErasureRecord(log, hist),
+                             actor=actor, store_ids=req.store_ids, verify=req.verify,
+                             audit_details={"created_by": creator,
+                                            "execution_mode": execution_mode,
+                                            "separation_of_duties": _separation.mode,
+                                            "actor_source": principal.source})
             except ExecutionError as e:
                 log.append(actor, "dsar_execution_refused", dsar_id, {"reason": str(e)})
                 raise HTTPException(status_code=409, detail=str(e)) from e
             hist.save_dsar(dsar)
-            connector_notes = {sid: n for sid, c in sorted(opened.items())
-                               if (n := _connector_erasure_notes(c))}
             _log_done(actor, "dsar_executed", dsar_id,
                       {"deleted": dsar.total_chunks_deleted,
                        "status": dsar.status, "created_by": creator,
                        "execution_mode": execution_mode,
                        "separation_of_duties": _separation.mode,
-                       "actor_source": principal.source,
-                       **({"connector_notes": connector_notes} if connector_notes else {})},
+                       "actor_source": principal.source},
                       completed=(f"the request was executed "
                                  f"({dsar.total_chunks_deleted} chunk(s) deleted)"))
             return dsar.evidence_bundle()

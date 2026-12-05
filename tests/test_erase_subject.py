@@ -338,3 +338,72 @@ def test_a_store_that_cannot_delete_still_reports_no_matches(log, history):
                      DeploymentErasureRecord(log, history))
     assert outcome.to_dict()["outcome"] == "passed"
     assert _actions(log) == ["erasure_assessed"]
+
+
+# --- under a DSAR ------------------------------------------------------------------
+
+def test_a_dsar_erasure_names_its_dsar_on_every_entry_and_the_receipt(log, history):
+    outcome = _erase(MemoryStore(), DeploymentErasureRecord(log, history),
+                     dsar_id="dsar-123")
+    assert [e.details.get("dsar_id") for e in log.entries] == ["dsar-123"] * 3
+    assert outcome.receipt["dsar_id"] == "dsar-123"
+    assert outcome.receipt["receipt_version"] == 2
+
+
+def test_a_direct_erasure_receipt_has_no_dsar(log, history):
+    receipt = _erase(MemoryStore(), DeploymentErasureRecord(log, history)).receipt
+    assert receipt["dsar_id"] is None
+    assert "dsar_id" not in log.entries[0].details
+
+
+def test_a_reviewed_report_is_executed_as_reviewed(log, history):
+    """A chunk that appeared after the review is not deleted unseen; the
+    verification reports it instead."""
+    from vecshield_platform.compliance import erasure_impact
+
+    store = MemoryStore()
+    reviewed = erasure_impact(store, SUBJECT)
+    store.chunks.append(Chunk(id="9", collection="tickets", text=f"late: {SUBJECT}",
+                              embedding=[9.0, 1.0]))
+
+    outcome = _erase(store, DeploymentErasureRecord(log, history), report=reviewed)
+
+    assert sorted(store.deleted) == ["0", "2"]
+    assert outcome.receipt["verification_outcome"] == "failed"
+    assert outcome.index_rows_removed is None
+
+
+def test_an_unverified_erasure_is_verified_later_without_deleting_again(log, history):
+    from vecshield_platform.compliance import erasure_impact
+
+    _index(history, "support-kb")
+    store = MemoryStore()
+    record = DeploymentErasureRecord(log, history)
+    reviewed = erasure_impact(store, SUBJECT)
+    first = _erase(store, record, verify=False, report=reviewed, dsar_id="dsar-1")
+    assert first.receipt["verification_outcome"] == "unverified"
+    assert first.index_rows_removed is None
+
+    later = _erase(store, record, report=reviewed, previous=first.execution,
+                   dsar_id="dsar-1")
+
+    assert store.deleted == ["0", "2"]                       # deleted once
+    assert later.execution.verified
+    assert later.index_rows_removed == 1                     # forgotten on verify
+    assert later.receipt["receipt_hash"] != first.receipt["receipt_hash"]
+    assert _actions(log)[-2:] == ["erasure_verified", "erasure_receipt"]
+    assert [e.action for e in log.entries].count("erasure_receipt") == 2
+
+
+def test_verifying_an_earlier_erasure_needs_its_report(log, history):
+    first = _erase(MemoryStore(), DeploymentErasureRecord(log, history), verify=False)
+    with pytest.raises(ValueError, match="impact report"):
+        _erase(MemoryStore(), DeploymentErasureRecord(log, history),
+               previous=first.execution)
+
+
+def test_an_unrecorded_completion_still_says_what_was_deleted(history):
+    with pytest.raises(CompletionNotRecorded) as raised:
+        _erase(MemoryStore(), DeploymentErasureRecord(FailingLog("erasure_receipt"),
+                                                      history))
+    assert raised.value.execution.total_deleted == 2

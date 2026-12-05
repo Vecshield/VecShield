@@ -797,6 +797,7 @@ def build_erasure_receipt(
     index_rows_removed: Optional[int] = None,
     connector_notes: Optional[dict] = None,
     extra_limitations: Optional[list[str]] = None,
+    dsar_id: Optional[str] = None,
 ) -> dict:
     """Build a durable record of what was erased and how it was verified.
 
@@ -808,6 +809,10 @@ def build_erasure_receipt(
     ``connector_notes`` is what the connector did beyond deleting chunks (F6);
     its ``limitation``, if any, is also listed under ``limitations`` so a
     reader of the receipt alone sees it. Both are inside the hash.
+
+    ``dsar_id`` names the DSAR the erasure ran under; None for a direct
+    erasure. Version 2 receipts carry it (and may have a null ``subject``,
+    when produced outside a deployment); version 1 receipts did not.
 
     Pure: returns JSON scalars only, so a caller can hand it straight to the
     hash-chained audit log, whose digest sorts keys and must stay stable.
@@ -833,8 +838,9 @@ def build_erasure_receipt(
                        if verification.methods else "")
 
     body: dict[str, Any] = {
-        "receipt_version": 1,
+        "receipt_version": 2,
         "subject": execution.subject,
+        "dsar_id": dsar_id,
         "store": store,
         "store_kind": store_kind,
         "actor": actor,
@@ -882,7 +888,15 @@ class IntentNotRecorded(RuntimeError):
 
 
 class CompletionNotRecorded(RuntimeError):
-    """The erasure happened, but an entry recording it could not be written."""
+    """The erasure happened, but an entry recording it could not be written.
+
+    ``execution`` is what was done, so a caller keeping its own record (a
+    DSAR) does not lose the deletion along with the audit entry.
+    """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.execution: Optional[ErasureExecution] = None
 
 
 class ErasureRecord:
@@ -1023,6 +1037,9 @@ def erase_subject(
     actor: str,
     verify: bool = True,
     audit_details: Optional[dict] = None,
+    dsar_id: Optional[str] = None,
+    report: Optional[ErasureReport] = None,
+    previous: Optional[ErasureExecution] = None,
 ) -> ErasureOutcome:
     """Erase ``subject`` from one store, verify it, and record what happened.
 
@@ -1033,27 +1050,45 @@ def erase_subject(
 
     ``connector`` is open and stays the caller's to close. ``store`` names it
     in the audit log and the receipt. ``audit_details`` is added to the intent
-    and execution entries (who authorised this, and how).
+    and execution entries (who authorised this, and how). ``dsar_id`` names
+    the DSAR this erasure runs under, on every entry and on the receipt.
+
+    ``report`` is an impact report already made and reviewed, as a DSAR's
+    second person reviews its scan: exactly its matches are deleted, rather
+    than whatever a fresh search finds. ``previous`` is an earlier execution of
+    this erasure whose deletions were acknowledged but never verified: it is
+    verified, not repeated, and the verification gets a receipt of its own.
+    ``previous`` needs ``report``.
 
     Raises, with nothing deleted, once a match is found:
       ``execution.SafeModeRefused`` while safe mode is on;
       ``UnsupportedCapability`` when the store cannot delete;
       ``IntentNotRecorded`` when the intent cannot be written.
     Raises after deleting:
-      ``CompletionNotRecorded`` when a later entry cannot be written.
+      ``CompletionNotRecorded`` when a later entry cannot be written; its
+      ``execution`` says what was done.
     An ``execution.ExecutionError`` raised once the intent is recorded is
     logged as ``erasure_execution_refused`` and re-raised.
     """
     from vecshield_platform.execution import ExecutionError, refuse_in_safe_mode
 
-    details = dict(audit_details or {})
+    details = {**(audit_details or {}), **({"dsar_id": dsar_id} if dsar_id else {})}
     key = record.subject_key(subject)
     keyed = {"subject_key": key} if key else {}
 
-    report = erasure_impact(connector, subject)
+    if previous is not None:
+        if report is None:
+            raise ValueError("verifying an earlier erasure needs its impact report")
+        return _verify_previous(connector, subject, store=store, record=record,
+                                actor=actor, details=details, keyed=keyed,
+                                report=report, previous=previous, dsar_id=dsar_id)
+
+    if report is None:
+        report = erasure_impact(connector, subject)
     if report.chunks_to_delete == 0:
         _record_done(record, actor, "erasure_assessed", store,
-                     {"coverage": report.coverage_status, "deleted": 0},
+                     {"coverage": report.coverage_status, "deleted": 0,
+                      **({"dsar_id": dsar_id} if dsar_id else {})},
                      completed="the store was assessed and nothing matched")
         return ErasureOutcome(store=store, report=report)
 
@@ -1064,20 +1099,64 @@ def erase_subject(
             f"{connector.kind} does not support delete_chunks(). "
             "Back up the store, remove chunks manually, and re-index."
         )
+
     _record_intent(record, actor, "erasure_execution_started", store,
                    {**keyed, "chunks": report.chunks_to_delete, **details},
                    refused="nothing was deleted")
     try:
         execution = execute_erasure(connector, plan_erasure(report), verify=verify)
     except ExecutionError as e:
-        record.append(actor, "erasure_execution_refused", store, {"reason": str(e)})
+        record.append(actor, "erasure_execution_refused", store,
+                      {"reason": str(e), **({"dsar_id": dsar_id} if dsar_id else {})})
         raise
     notes = _connector_erasure_notes(connector)
-    _record_done(record, actor, "erasure_executed", store,
-                 {**keyed, "deleted": execution.total_deleted, "ok": execution.ok,
-                  **details, **({"connector_notes": notes} if notes else {})},
-                 completed=f"{execution.total_deleted} chunk(s) were deleted")
+    try:
+        _record_done(record, actor, "erasure_executed", store,
+                     {**keyed, "deleted": execution.total_deleted, "ok": execution.ok,
+                      **details, **({"connector_notes": notes} if notes else {})},
+                     completed=f"{execution.total_deleted} chunk(s) were deleted")
+        return _forget_and_seal(connector, subject, store=store, record=record,
+                                actor=actor, key=key, report=report,
+                                execution=execution, notes=notes, dsar_id=dsar_id,
+                                completed=(f"{execution.total_deleted} chunk(s) were "
+                                           "deleted and the execution was logged"))
+    except CompletionNotRecorded as e:
+        e.execution = execution
+        raise
 
+
+def _verify_previous(connector: Connector, subject: str, *, store: str,
+                     record: ErasureRecord, actor: str, details: dict, keyed: dict,
+                     report: ErasureReport, previous: ErasureExecution,
+                     dsar_id: Optional[str]) -> ErasureOutcome:
+    """Verify deletions an earlier call acknowledged, without repeating them."""
+    verification = verify_erasure(
+        connector, subject, expected_deleted=previous.total_deleted,
+        collections=report.requested_collections,
+        required_collections=list(report.collection_sizes))
+    from dataclasses import replace
+    execution = replace(previous, verification=verification)
+    notes = _connector_erasure_notes(connector)
+    try:
+        _record_done(record, actor, "erasure_verified", store,
+                     {**keyed, "verified": execution.verified, "ok": execution.ok,
+                      **details},
+                     completed="an earlier erasure was verified")
+        return _forget_and_seal(connector, subject, store=store, record=record,
+                                actor=actor, key=keyed.get("subject_key"),
+                                report=report, execution=execution, notes=notes,
+                                dsar_id=dsar_id,
+                                completed="an earlier erasure was verified and logged")
+    except CompletionNotRecorded as e:
+        e.execution = execution
+        raise
+
+
+def _forget_and_seal(connector: Connector, subject: str, *, store: str,
+                     record: ErasureRecord, actor: str, key: Optional[str],
+                     report: ErasureReport, execution: ErasureExecution,
+                     notes: Optional[dict], dsar_id: Optional[str],
+                     completed: str) -> ErasureOutcome:
     # The subject's index rows for this store go with their data, before the
     # receipt is built so the count is inside its hash (ADR 0006).
     forgotten = record.forget(subject, store) if execution.verified else None
@@ -1088,11 +1167,9 @@ def erase_subject(
     receipt = build_erasure_receipt(
         replace(execution, subject=key), store=store, actor=actor,
         store_kind=connector.kind, scope=list(execution.deleted),
-        index_rows_removed=forgotten, connector_notes=notes,
+        index_rows_removed=forgotten, connector_notes=notes, dsar_id=dsar_id,
         extra_limitations=None if record.sealed else [STANDALONE_RECEIPT_LIMITATION])
-    _record_done(record, actor, "erasure_receipt", store, receipt,
-                 completed=(f"{execution.total_deleted} chunk(s) were deleted "
-                            "and the execution was logged"))
+    _record_done(record, actor, "erasure_receipt", store, receipt, completed=completed)
     return ErasureOutcome(store=store, report=report, execution=execution,
                           receipt=receipt, index_rows_removed=forgotten,
                           connector_notes=notes)
