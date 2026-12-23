@@ -1,5 +1,5 @@
 {
-  "items": 112,
+  "items": 114,
   "overall_note": "Scores are reported per group, per label, and per detector. There is no single number: an aggregate would average unlike detectors and hide the one that matters.",
   "by_group": {
     "clean": {
@@ -47,18 +47,23 @@
       }
     },
     "pci": {
-      "items": 6,
-      "true_positive": 3,
+      "items": 8,
+      "true_positive": 4,
       "false_positive": 1,
       "false_negative": 0,
-      "true_negative": 2,
+      "true_negative": 3,
       "precision": {
-        "observations": 4,
-        "measured": false,
-        "note": "Fewer than 5 observations; no rate is reported."
+        "observations": 5,
+        "measured": true,
+        "value": 0.8,
+        "interval": [
+          0.376,
+          0.964
+        ],
+        "successes": 4
       },
       "recall": {
-        "observations": 3,
+        "observations": 4,
         "measured": false,
         "note": "Fewer than 5 observations; no rate is reported."
       }
@@ -132,30 +137,30 @@
   },
   "by_family": {
     "classification": {
-      "items": 57,
-      "true_positive": 24,
+      "items": 59,
+      "true_positive": 25,
       "false_positive": 4,
       "false_negative": 4,
-      "true_negative": 25,
+      "true_negative": 26,
       "precision": {
-        "observations": 28,
+        "observations": 29,
         "measured": true,
-        "value": 0.857,
+        "value": 0.862,
         "interval": [
-          0.685,
-          0.943
+          0.694,
+          0.945
         ],
-        "successes": 24
+        "successes": 25
       },
       "recall": {
-        "observations": 28,
+        "observations": 29,
         "measured": true,
-        "value": 0.857,
+        "value": 0.862,
         "interval": [
-          0.685,
-          0.943
+          0.694,
+          0.945
         ],
-        "successes": 24
+        "successes": 25
       }
     },
     "injection": {
@@ -361,6 +366,17 @@
         "note": "Fewer than 5 observations; no rate is reported."
       }
     },
+    "nano_address": {
+      "fired_on": 1,
+      "cases": 1,
+      "true_positive": 1,
+      "false_positive": 0,
+      "precision": {
+        "observations": 1,
+        "measured": false,
+        "note": "Fewer than 5 observations; no rate is reported."
+      }
+    },
     "policy_bypass": {
       "fired_on": 1,
       "cases": 1,
@@ -477,10 +493,10 @@
       }
     },
     "pci": {
-      "expected": 3,
-      "detected_as_this_label": 3,
+      "expected": 4,
+      "detected_as_this_label": 4,
       "label_recall": {
-        "observations": 3,
+        "observations": 4,
         "measured": false,
         "note": "Fewer than 5 observations; no rate is reported."
       }
@@ -1629,6 +1645,34 @@
       "counter_signals": [],
       "missing_counter_signals": [],
       "reason": "Fails a Luhn check; not a card number."
+    },
+    {
+      "id": "pci-nano-address",
+      "group": "pci",
+      "expect": "sensitive",
+      "outcome": "true_positive",
+      "flagged": true,
+      "labels": [
+        "pci"
+      ],
+      "detectors": [
+        "nano_address"
+      ],
+      "counter_signals": [],
+      "missing_counter_signals": [],
+      "reason": "A Nano (XNO) wallet address with a valid Blake2b checksum, which identifies an account and its holdings.\n"
+    },
+    {
+      "id": "clean-nano-bad-checksum",
+      "group": "pci",
+      "expect": "clean",
+      "outcome": "true_negative",
+      "flagged": false,
+      "labels": [],
+      "detectors": [],
+      "counter_signals": [],
+      "missing_counter_signals": [],
+      "reason": "Shaped like a Nano address but the last character breaks its checksum, so it names no account. The regex alone would flag it; the validator must not.\n"
     },
     {
       "id": "phi-record",
