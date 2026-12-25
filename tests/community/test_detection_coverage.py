@@ -117,6 +117,10 @@ DETECTION_CASES = {
         "send to 3rw7ivtioGVenUx3v1e28rAdxnhnueYU",
         SensitivityLabel.PCI,
     ),
+    "nano_address": (
+        "pay nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3",
+        SensitivityLabel.PCI,
+    ),
     "user_agent_string": (
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15)",
         SensitivityLabel.PII,
@@ -333,6 +337,9 @@ def test_each_builtin_detector_fires(detector, text, expected_label):
         # Newly validated: these two used to accept any run of the right shape.
         ("IMEI 490154203237519", "imei_number"),
         ("build id ABCDEFGH12345678Z", "vehicle_vin"),
+        # A Nano address carries a Blake2b checksum: one wrong character in
+        # the last position (the genesis account ends in ...ohr3).
+        ("pay nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr4", "nano_address"),
         # "fingerprint" is this product's own vocabulary for finding identity,
         # and every runbook uses it for hashes. Only the biometric senses fire.
         ("the finding fingerprint is stable across runs", "biometric_reference"),

@@ -9,6 +9,10 @@ Versioning before and after the `1.0.0` release.
 
 ### Added
 
+- `nano_address` (PCI): Nano (XNO) wallet addresses, `nano_` or legacy `xrb_`
+  plus 60 base32 characters, kept only when the address's own Blake2b-40
+  checksum matches (`checksums.nano_address_ok`). Two corpus items in
+  `pci.yaml`, one of them a hard negative with a broken checksum.
 - `vecshield.injection`: the prompt-injection scanner, moved from the platform.
   Rule pack `2026.11.1`, 76 rules: 39 of the 40 earlier patterns kept and
   given ids (three gained bounds on their gaps; the markup pattern, which

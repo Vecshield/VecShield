@@ -75,6 +75,9 @@ Changes to the detection engine specifically are also tracked in
   RLS table. A new HIGH rule, `partition_bypasses_row_security`, reports a
   partition with no row security of its own that the retrieval role or PUBLIC
   can read directly, bypassing the parent's policies.
+- Detection: `nano_address` (PCI) finds Nano (XNO) wallet addresses and keeps
+  only those whose Blake2b checksum matches. Details in the
+  [detection changelog](docs/library/detection-changelog.md).
 
 ### Changed
 
