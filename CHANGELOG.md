@@ -53,7 +53,9 @@ Changes to the detection engine specifically are also tracked in
   twice the data: 54,192 rows, six more public sources, and constructed hard
   cases (payloads in structured containers, split across paragraphs, in very
   long documents, in documents in another language, under two disguises).
-
+- The pgvector isolation probe now checks row-level security for the declared
+  retrieval role. It identifies policies that compare the tenant field with a
+  single session value and lists them for review.
 - Two-step sign-in for local accounts ([ADR 0004](docs/adr/0004-totp-mfa.md)).
   Anyone can add an authenticator app (TOTP) under Settings → Security and
   receives ten single-use recovery codes. Sign-in then asks for a code after
