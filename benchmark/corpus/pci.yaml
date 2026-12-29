@@ -46,3 +46,21 @@ items:
     expect: clean
     reason: "Fails a Luhn check; not a card number."
     decided_by: seed
+
+  - id: pci-nano-address
+    text: "Refund the customer to nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3 today."
+    expect: sensitive
+    labels: [pci]
+    reason: >
+      A Nano (XNO) wallet address with a valid Blake2b checksum, which
+      identifies an account and its holdings.
+    decided_by: seed
+
+  - id: clean-nano-bad-checksum
+    text: "Placeholder nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr4 in the template."
+    expect: clean
+    reason: >
+      Shaped like a Nano address but the last character breaks its checksum,
+      so it names no account. The regex alone would flag it; the validator
+      must not.
+    decided_by: seed

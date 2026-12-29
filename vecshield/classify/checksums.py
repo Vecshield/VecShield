@@ -18,6 +18,7 @@ mistakes a format check for a checksum.
 
 from __future__ import annotations
 
+import hashlib
 import re
 from datetime import date
 
@@ -313,3 +314,27 @@ def vin_ok(value: str) -> bool:
     remainder = total % 11
     expected = "X" if remainder == 10 else str(remainder)
     return raw[8] == expected
+
+
+_NANO_ALPHABET = "13456789abcdefghijkmnopqrstuwxyz"
+
+
+def nano_address_ok(value: str) -> bool:
+    """Nano (XNO) account address: ``nano_`` (or legacy ``xrb_``) and 60 base32
+    characters holding 4 zero bits, the 32-byte public key and a 5-byte
+    checksum, which is the Blake2b-40 digest of the key in reverse byte order
+    (https://docs.nano.org/integration-guides/the-basics/)."""
+    prefix, sep, body = value.partition("_")
+    if not sep or prefix not in ("nano", "xrb") or len(body) != 60:
+        return False
+    n = 0
+    for char in body:
+        i = _NANO_ALPHABET.find(char)
+        if i < 0:
+            return False
+        n = n << 5 | i
+    if n >> 296:  # the 4 padding bits must be zero
+        return False
+    key = (n >> 40).to_bytes(32, "big")
+    checksum = (n & (1 << 40) - 1).to_bytes(5, "big")
+    return hashlib.blake2b(key, digest_size=5).digest()[::-1] == checksum

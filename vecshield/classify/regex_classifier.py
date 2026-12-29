@@ -22,6 +22,7 @@ from vecshield.classify.checksums import (
     greece_amka_ok,
     imei_ok,
     ireland_ppsn_ok,
+    nano_address_ok,
     norway_fodselsnummer_ok,
     poland_pesel_ok,
     portugal_nif_ok,
@@ -1458,6 +1459,15 @@ DETECTORS: list[Detector] = [
             r"|(?:bc1|ltc1)[ac-hj-np-z02-9]{11,71})\b"
         ),
         0.80,
+    ),
+    # Nano (XNO): nano_ (or legacy xrb_) + 60 base32 characters, validated
+    # with the address's own Blake2b checksum.
+    Detector(
+        "nano_address",
+        SensitivityLabel.PCI,
+        re.compile(r"\b(?:nano|xrb)_[13][13-9a-km-uw-z]{59}\b"),
+        0.90,
+        validator=nano_address_ok,
     ),
     # ── User-agent strings ───────────────────────────────────────────────────
     # "Mozilla/5.0 (...)" / "Opera/x.y (...)" are unique to UA headers.
