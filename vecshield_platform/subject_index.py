@@ -163,6 +163,25 @@ def subject_key(value: str, salt: bytes, *, detector: str = "") -> str:
     return hmac.new(salt, normalized.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
+def audit_subject_key(subject: str, salt: bytes) -> str:
+    """The keyed hash that names a subject in the audit log and in receipts.
+
+    The audit log is kept for years and cannot be edited, so it must not become
+    a standing list of who asked to be forgotten (F3). Someone holding the
+    deployment key can check whether an entry concerns a given person; a reader
+    of the log cannot recover who it was.
+
+    Deliberately not :func:`subject_key`: the domain prefix keeps an audit
+    entry's key from doubling as a subject-index lookup key, though both use
+    the same deployment key. Changing this construction makes every key
+    already in an audit log uncheckable.
+    """
+    digest = hmac.new(salt, b"vecshield-audit-subject\x00"
+                      + normalize_identifier(subject).encode("utf-8"),
+                      hashlib.sha256).hexdigest()
+    return f"subject-key:{digest}"
+
+
 def candidate_keys(subject: str, salt: bytes) -> list[str]:
     """Every key a free-text subject string could be filed under.
 

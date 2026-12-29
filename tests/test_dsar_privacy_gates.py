@@ -138,3 +138,28 @@ def test_dsar_job_is_restricted_for_non_compliance(env):
     assert viewer["result"] is None and viewer["resource"] == "(restricted)"
     listed = client.get("/admin/jobs", headers=VIEWER).json()["jobs"]
     assert SUBJECT not in str(listed) and SUBJECT.lower() not in str(listed).lower()
+
+
+def test_a_dsar_erasure_seals_a_receipt_under_its_id_and_forgets_the_store(env, monkeypatch):
+    """A DSAR erasure leaves what a direct one does: a sealed receipt naming the
+    subject by key, and the subject's index rows for that store gone."""
+    client, hist, log, _ = env
+    monkeypatch.setenv("VECSHIELD_SAFE_MODE", "0")
+    client.post("/stores/demo/scan", headers=ADMIN)
+    assert client.get("/admin/subject-index", headers=ALICE).json()["locations"] == 1
+
+    d = client.post("/admin/dsar", headers=ALICE, json={"subject": SUBJECT}).json()
+    r = client.post(f"/admin/dsar/{d['id']}/execute", headers=BOB, json={})
+    assert r.status_code == 200, r.text
+
+    receipts = client.get("/stores/demo/erasure/receipts", headers=ALICE).json()
+    assert receipts["count"] == 1 and receipts["chain_verified"] is True
+    receipt = receipts["receipts"][0]
+    assert receipt["dsar_id"] == d["id"]
+    assert receipt["subject"].startswith("subject-key:")
+    assert receipt["actor"] == "bob"
+    assert receipt["index_rows_removed"] == 1
+    store = r.json()["per_store_detail"][0]
+    assert store["receipt_hash"] == receipt["receipt_hash"]
+    assert client.get("/admin/subject-index", headers=ALICE).json()["locations"] == 0
+    assert not _raw_subject_anywhere(log)

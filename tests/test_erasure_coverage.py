@@ -16,6 +16,11 @@ from vecshield_platform.compliance.erasure import (
 from vecshield_platform.connectors.base import Connector
 
 
+from vecshield_platform.compliance.erasure import StandaloneErasureRecord
+
+STANDALONE = StandaloneErasureRecord()
+
+
 @pytest.fixture(autouse=True)
 def writes_permitted(monkeypatch):
     """These tests execute erasures, which safe mode refuses. The safe-mode
@@ -177,7 +182,7 @@ def test_verification_cannot_shrink_previously_inspected_scope():
 def test_dsar_does_not_skip_zero_match_stores_with_discovery_gaps(connector):
     registry = Registry(uncertain=connector, clean=MemoryConnector())
     record = scan_all_stores(create_dsar("subject"), registry)
-    execute_dsar(record, registry, store_ids=["clean"])
+    execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests", store_ids=["clean"])
     assert record.status == "partial_error"
     assert not record.ok
     assert not record.verified
@@ -190,11 +195,11 @@ def test_dsar_does_not_skip_zero_match_stores_with_discovery_gaps(connector):
 def test_dsar_partial_selection_cannot_close_unexecuted_store():
     registry = Registry(first=MemoryConnector(["subject"]), second=MemoryConnector(["subject"]))
     record = scan_all_stores(create_dsar("subject"), registry)
-    execute_dsar(record, registry, store_ids=["first"])
+    execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests", store_ids=["first"])
     assert record.total_chunks_deleted == 1
     assert record.status == "partial_error"
     assert not record.verified
-    execute_dsar(record, registry, store_ids=["second"])
+    execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests", store_ids=["second"])
     assert record.status == "executed"
     assert record.verified
     assert registry.connectors["first"].delete_calls == 1
@@ -204,12 +209,12 @@ def test_dsar_requires_verification_and_retry_does_not_repeat_deletion():
     connector = MemoryConnector(["subject"])
     registry = Registry(records=connector)
     record = scan_all_stores(create_dsar("subject"), registry)
-    execute_dsar(record, registry, verify=False)
+    execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests", verify=False)
     assert record.status == "awaiting_verification"
     assert not record.ok
     assert not record.verified
     record = DSARRecord.from_dict(json.loads(json.dumps(record.to_dict())))
-    execute_dsar(record, registry, verify=True)
+    execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests", verify=True)
     assert record.status == "executed"
     assert record.verified
     assert connector.delete_calls == 1
@@ -218,7 +223,7 @@ def test_dsar_requires_verification_and_retry_does_not_repeat_deletion():
 def test_legacy_executed_dsar_is_not_verified_after_reload():
     registry = Registry(records=MemoryConnector())
     record = scan_all_stores(create_dsar("subject"), registry)
-    execute_dsar(record, registry)
+    execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests")
     payload = record.to_dict()
     payload["stores"][0]["impact"].pop("coverage_status")
     restored = DSARRecord.from_dict(payload)
@@ -231,7 +236,7 @@ def test_legacy_executed_dsar_is_not_verified_after_reload():
 def test_empty_or_missing_dsar_scope_is_not_verified(store_ids):
     registry = Registry(records=MemoryConnector())
     record = scan_all_stores(create_dsar("subject"), registry, store_ids=store_ids)
-    execute_dsar(record, registry)
+    execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests")
     assert record.status == "partial_error"
     assert not record.ok
     assert not record.verified
@@ -292,7 +297,7 @@ def test_dsar_execution_obeys_safe_mode_before_opening_a_store(monkeypatch):
     registry = Registry(records=connector)
     record = scan_all_stores(create_dsar("subject"), registry)
     with pytest.raises(SafeModeRefused, match="VECSHIELD_SAFE_MODE=0"):
-        execute_dsar(record, registry)
+        execute_dsar(record, registry, erasure_record=STANDALONE, actor="tests")
     assert connector.delete_calls == 0
     assert record.status == "scanned"
 

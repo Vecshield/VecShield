@@ -12,6 +12,11 @@ from vecshield_platform.compliance.dsar import (
 )
 
 
+from vecshield_platform.compliance.erasure import StandaloneErasureRecord
+
+STANDALONE = StandaloneErasureRecord()
+
+
 @pytest.fixture(autouse=True)
 def writes_permitted(monkeypatch):
     """These tests execute erasures, which safe mode refuses (see
@@ -80,7 +85,7 @@ def test_scan_all_stores_filtered_by_store_ids(chroma_registry):
 def test_execute_dsar_deletes_and_verifies(chroma_registry):
     dsar = create_dsar("dsar@test.com")
     scan_all_stores(dsar, chroma_registry)
-    execute_dsar(dsar, chroma_registry, verify=True)
+    execute_dsar(dsar, chroma_registry, erasure_record=STANDALONE, actor="tests", verify=True)
 
     assert dsar.status == "executed"
     assert dsar.total_chunks_deleted == 1
@@ -95,7 +100,7 @@ def test_execute_dsar_deletes_and_verifies(chroma_registry):
 def test_execute_dsar_skips_clean_stores(chroma_registry):
     dsar = create_dsar("nobody@nowhere.test")
     scan_all_stores(dsar, chroma_registry)
-    execute_dsar(dsar, chroma_registry)
+    execute_dsar(dsar, chroma_registry, erasure_record=STANDALONE, actor="tests")
 
     # No matches in any store → nothing executed, status still executed
     assert dsar.total_chunks_deleted == 0
@@ -104,7 +109,7 @@ def test_execute_dsar_skips_clean_stores(chroma_registry):
 def test_evidence_bundle_structure(chroma_registry):
     dsar = create_dsar("dsar@test.com")
     scan_all_stores(dsar, chroma_registry)
-    execute_dsar(dsar, chroma_registry, verify=True)
+    execute_dsar(dsar, chroma_registry, erasure_record=STANDALONE, actor="tests", verify=True)
 
     bundle = dsar.evidence_bundle()
     assert bundle["dsar_id"] == dsar.id
@@ -120,7 +125,7 @@ def test_execute_requires_scanned_status():
     # pending → not scanned → should raise
     with pytest.raises(ValueError, match="scanned"):
         from vecshield_platform.api.registry import StoreRegistry
-        execute_dsar(dsar, StoreRegistry())
+        execute_dsar(dsar, StoreRegistry(), erasure_record=STANDALONE, actor="tests")
 
 
 def test_dsar_from_dict_handles_error_store():
@@ -200,7 +205,7 @@ def test_dsar_roundtrip_preserves_execution(chroma_registry):
     """Rehydrating a DSAR (the GET /evidence path) must keep deletion evidence."""
     dsar = create_dsar("dsar@test.com")
     scan_all_stores(dsar, chroma_registry)
-    execute_dsar(dsar, chroma_registry, verify=True)
+    execute_dsar(dsar, chroma_registry, erasure_record=STANDALONE, actor="tests", verify=True)
     assert dsar.total_chunks_deleted == 1
 
     restored = DSARRecord.from_dict(dsar.to_dict())
@@ -245,3 +250,40 @@ def test_api_dsar_execute_and_evidence_preserve_counts(tmp_path):
     ev = c.get(f"/admin/dsar/{did}/evidence").json()
     assert ev["summary"]["total_chunks_deleted"] == 1
     assert ev["status"] == "executed"
+
+
+def test_a_dsar_seals_one_receipt_per_erased_store_and_forgets_only_those(chroma_registry):
+    from vecshield_platform.compliance import AuditLog, DeploymentErasureRecord
+    from vecshield_platform.history import ScanHistory
+    from vecshield_platform.subject_index import SubjectLocation, candidate_keys, subject_key
+
+    hist, log = ScanHistory(), AuditLog()
+    key = subject_key("dsar@test.com", hist.subject_salt())
+    hist.record_subject_locations(
+        [SubjectLocation(key, sid, "c", "x", "email", "text") for sid in ("store-a", "crm")],
+        coverage_complete=True)
+    dsar = create_dsar("dsar@test.com")
+    scan_all_stores(dsar, chroma_registry)
+
+    execute_dsar(dsar, chroma_registry, erasure_record=DeploymentErasureRecord(log, hist),
+                 actor="bob", audit_details={"execution_mode": "second_person"})
+
+    receipts = [e for e in log.entries if e.action == "erasure_receipt"]
+    assert [(e.target, e.details["dsar_id"]) for e in receipts] == [("store-a", dsar.id)]
+    store_a = next(r for r in dsar.stores if r.store_id == "store-a")
+    store_b = next(r for r in dsar.stores if r.store_id == "store-b")
+    assert store_a.receipt_hash == receipts[0].details["receipt_hash"]
+    assert store_b.receipt_hash is None
+    rows = hist.lookup_subject(candidate_keys("dsar@test.com", hist.subject_salt()))
+    assert [r["store_id"] for r in rows] == ["crm"]
+    assert DSARRecord.from_dict(dsar.to_dict()).stores[0].receipt_hash == \
+        dsar.stores[0].receipt_hash
+    assert "dsar@test.com" not in repr([e.to_dict() for e in log.entries])
+
+
+def test_a_dsar_without_a_deployment_keeps_no_receipt_hash(chroma_registry):
+    dsar = create_dsar("dsar@test.com")
+    scan_all_stores(dsar, chroma_registry)
+    execute_dsar(dsar, chroma_registry, erasure_record=STANDALONE, actor="tests")
+    assert dsar.status == "executed"
+    assert all(r.receipt_hash is None for r in dsar.stores)

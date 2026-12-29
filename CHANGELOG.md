@@ -78,6 +78,27 @@ Changes to the detection engine specifically are also tracked in
 
 ### Changed
 
+- Erasing a subject from one store is one module:
+  `vecshield_platform.compliance.erase_subject`. It finds the subject's chunks,
+  records the intent, deletes and verifies them, records the execution, forgets
+  the subject's index rows for that store, and seals a receipt. It records into
+  a `DeploymentErasureRecord` (audit log, subject key, subject index) or a
+  `StandaloneErasureRecord` (none of them; its receipt does not name the
+  subject, per ADR 0006). `POST /stores/{id}/erasure/execute` now goes through
+  it, and its responses are unchanged, with three exceptions:
+  - it answers `409 history not configured` on a server without scan history
+    (`vecshield serve` always has one);
+  - a store that cannot delete is refused before the intent is logged, so no
+    `erasure_execution_started` entry is left without an outcome;
+  - `separation_of_duties` is also recorded on the intent entry.
+- Erasure receipts are `receipt_version` 2: they carry `dsar_id` (null for a
+  direct erasure), and `subject` is null for a receipt produced outside a
+  deployment.
+- `compliance.dsar.execute_dsar` takes `erasure_record=` and `actor=`
+  (required), plus optional `audit_details=`. Its unused
+  `skip_stores_without_matches` parameter is gone. The `dsar_executed` audit
+  entry no longer carries `connector_notes`; each store's `erasure_executed`
+  entry and receipt do.
 - The `prompt_injection` check outcome records how the text was read
   (`method`, `detection_layers`, `rule_pack`, the languages with rules) and is
   partial when a surface was longer than the scan limit or ran out of scan
@@ -101,6 +122,20 @@ Changes to the detection engine specifically are also tracked in
 
 ### Fixed
 
+- Erasing a subject from one store no longer drops their subject-index rows
+  for every other store. Only the erased store's rows go, once its erasure is
+  verified; the rest still point at data that is there. The receipt's
+  `index_rows_removed` counts that store's rows. See
+  [ADR 0006](docs/adr/0006-erasure-scope-and-receipts.md).
+- A DSAR erasure now leaves the same record as a direct one. Each store it
+  erases from gets its own `erasure_execution_started`, `erasure_executed` and
+  sealed `erasure_receipt` entries carrying the `dsar_id`, and the subject's
+  index rows for that store are forgotten once the erasure verifies. Before, a
+  DSAR sealed no receipt and left the index rows behind. The receipts are listed
+  by `GET /stores/{id}/erasure/receipts`, and each store's entry in the DSAR
+  evidence bundle gives its `receipt_hash`. A store whose deletion was
+  acknowledged but not verified is verified on the next execution, which
+  writes `erasure_verified` and seals a receipt of its own.
 - The README now works as the PyPI project page: the logo and links are
   absolute URLs, which PyPI needs. It also says that `vecshield[nlp]` needs a
   spaCy model installed separately. Without one, `check_text()` and

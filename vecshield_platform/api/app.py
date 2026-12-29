@@ -62,10 +62,7 @@ from vecshield_platform.access import (
 )
 from vecshield_platform.compliance import (
     AuditLog,
-    build_erasure_receipt,
     erasure_impact,
-    execute_erasure,
-    plan_erasure,
 )
 from vecshield_platform.compliance.allowlist import (
     SuppressionError,
@@ -999,14 +996,9 @@ def create_app(
     _ephemeral_subject_salt = _secrets_mod.token_bytes(32)
 
     def _audit_subject(subject: str) -> str:
-        import hashlib as _hashlib
-        import hmac as _hmac
-        from vecshield_platform.subject_index import normalize_identifier
+        from vecshield_platform.subject_index import audit_subject_key
         salt = hist.subject_salt() if hist is not None else _ephemeral_subject_salt
-        digest = _hmac.new(salt, b"vecshield-audit-subject\x00"
-                           + normalize_identifier(subject).encode("utf-8"),
-                           _hashlib.sha256).hexdigest()
-        return f"subject-key:{digest}"
+        return audit_subject_key(subject, salt)
     # A plan still "executing" at startup was claimed by a process that died
     # mid-run (the audit log's single-writer lock means no live server holds
     # it). Some of its writes may have landed, so it is halted, not re-staged.
@@ -2190,42 +2182,24 @@ def create_app(
         # without loading NLP to say so.
         return {**report.to_dict(), "detection": detection_status()}
 
-    def _connector_erasure_notes(conn: Any) -> Optional[dict]:
-        notes = getattr(conn, "erasure_notes", None)
-        if not callable(notes):
-            return None
-        try:
-            value = notes()
-        except Exception:  # noqa: BLE001 - a note must never fail an erasure
-            return None
-        return value if isinstance(value, dict) and value else None
-
-    def _reseal_receipt(receipt: dict, connector_notes: dict) -> dict:
-        """Add connector notes to a receipt and recompute its hash.
-
-        Uses the same canonical form as ``build_erasure_receipt`` (sorted keys,
-        compact separators, ``default=str``), so the hash still covers every
-        field. A note's ``limitation`` is also appended to ``limitations`` so
-        a reader of the receipt alone sees it.
-        """
-        import hashlib as _hashlib
-        body = {k: v for k, v in receipt.items() if k != "receipt_hash"}
-        body["connector_notes"] = connector_notes
-        limitation = connector_notes.get("limitation")
-        if limitation:
-            body["limitations"] = [*body.get("limitations", []), limitation]
-        canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
-        body["receipt_hash"] = _hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return body
-
     @app.post("/stores/{store_id}/erasure/execute")
     def erasure_execute(store_id: str, req: ErasureExecuteRequest,
                         background: bool = False,
                         principal: "Principal" = Depends(require_compliance_principal)):
+        from vecshield_platform.compliance.erasure import (
+            CompletionNotRecorded,
+            DeploymentErasureRecord,
+            IntentNotRecorded,
+            erase_subject,
+        )
         from vecshield_platform.connectors.base import UnsupportedCapability
         from vecshield_platform.execution import ExecutionError
         actor = principal.subject
         _assert_store(store_id)
+        if hist is None:
+            # The subject key and the subject index both live in history; an
+            # erasure without them could neither key its receipt nor forget.
+            raise HTTPException(status_code=409, detail="history not configured")
         _refuse_in_safe_mode(actor, "erasure_execution", store_id)
         # A direct erasure has no request record a second person could review
         # and run, so it is an admin's (or a deployment without separation of
@@ -2236,74 +2210,28 @@ def create_app(
                        {"reason": "second_person_required",
                         "separation_of_duties": _separation.mode})
             raise HTTPException(status_code=403, detail=ERASURE_NEEDS_DSAR_DETAIL)
-        store_kind = reg().get(store_id).kind
+        record = DeploymentErasureRecord(log, hist)
 
         def _work() -> dict:
             conn = _store(store_id)
             try:
-                report = erasure_impact(conn, req.subject)
-                if report.chunks_to_delete == 0:
-                    complete = report.coverage_complete
-                    log.append(actor, "erasure_assessed", store_id,
-                               {"coverage": report.coverage_status, "deleted": 0})
-                    return {"ok": complete, "outcome": "passed" if complete else "inconclusive",
-                            "message": ("no matches observed in the fully inspected scope"
-                                        if complete else "discovery incomplete; verification inconclusive"),
-                            "total_deleted": 0, "report": report.to_dict()}
-                p = plan_erasure(report)
-                _log_intent(actor, "erasure_execution_started", store_id,
-                            {"subject_key": _audit_subject(req.subject),
-                             "chunks": report.chunks_to_delete,
-                             "execution_mode": execution_mode,
-                             "actor_source": principal.source},
-                            refused="nothing was deleted")
-                try:
-                    execution = execute_erasure(conn, p, verify=req.verify)
-                except UnsupportedCapability as e:
-                    raise HTTPException(status_code=400, detail=str(e))
-                except ExecutionError as e:
-                    log.append(actor, "erasure_execution_refused", store_id,
-                               {"reason": str(e)})
-                    raise HTTPException(status_code=409, detail=str(e)) from e
-                # What the connector did beyond deleting chunks (e.g. whether
-                # OpenAI File objects were deleted too, F6).
-                connector_notes = _connector_erasure_notes(conn)
+                outcome = erase_subject(
+                    conn, req.subject, store=store_id, record=record, actor=actor,
+                    verify=req.verify,
+                    audit_details={"execution_mode": execution_mode,
+                                   "separation_of_duties": _separation.mode,
+                                   "actor_source": principal.source})
+            except UnsupportedCapability as e:
+                raise HTTPException(status_code=400, detail=str(e)) from e
+            except IntentNotRecorded as e:
+                raise HTTPException(status_code=503, detail=str(e)) from e
+            except CompletionNotRecorded as e:
+                raise HTTPException(status_code=500, detail=str(e)) from e
+            except ExecutionError as e:
+                raise HTTPException(status_code=409, detail=str(e)) from e
             finally:
                 conn.close()
-            _log_done(actor, "erasure_executed", store_id,
-                      {"subject_key": _audit_subject(req.subject),
-                       "deleted": execution.total_deleted,
-                       "ok": execution.ok, "execution_mode": execution_mode,
-                       "separation_of_duties": _separation.mode,
-                       "actor_source": principal.source,
-                       **({"connector_notes": connector_notes} if connector_notes else {})},
-                      completed=f"{execution.total_deleted} chunk(s) were deleted")
-            # The receipt is the durable record of what was verified. It goes
-            # into the hash-chained log so it cannot be edited after the fact,
-            # and it carries its own limitations rather than implying none.
-            # The subject's index rows go with their data. An index that
-            # outlived the chunks it pointed at would be a standing record
-            # that this particular person asked to be forgotten. Done before
-            # the receipt is built so the count is inside its hash rather
-            # than added to a document already sealed.
-            forgotten = None
-            if hist is not None and execution.verified:
-                from vecshield_platform.subject_index import candidate_keys
-                forgotten = hist.forget_subject(
-                    candidate_keys(req.subject, hist.subject_salt()))
-            # The receipt names the subject by its audit key (F3), so the
-            # sealed copy in the chain never holds the raw identifier.
-            import dataclasses as _dc
-            receipt = build_erasure_receipt(
-                _dc.replace(execution, subject=_audit_subject(req.subject)),
-                store=store_id, actor=actor, store_kind=store_kind,
-                scope=list(execution.deleted), index_rows_removed=forgotten)
-            if connector_notes:
-                receipt = _reseal_receipt(receipt, connector_notes)
-            _log_done(actor, "erasure_receipt", store_id, receipt,
-                      completed=(f"{execution.total_deleted} chunk(s) were deleted "
-                                 "and the execution was logged"))
-            return {**execution.to_dict(), "receipt": receipt}
+            return outcome.to_dict()
 
         return _maybe_background("erasure_execute", _work, background=background,
                                  actor=actor, resource=store_id)
@@ -4853,6 +4781,7 @@ def create_app(
         cannot also run it, unless they hold admin or the deployment's
         separation of duties is off. The audit entry says which applied.
         """
+        from vecshield_platform.compliance.erasure import DeploymentErasureRecord
         from vecshield_platform.execution import ExecutionError
         actor = principal.subject
         if hist is None:
@@ -4900,36 +4829,25 @@ def create_app(
                         {"created_by": creator, "execution_mode": execution_mode,
                          "store_ids": req.store_ids, "actor_source": principal.source},
                         refused="nothing was deleted")
-            opened: dict[str, Any] = {}
-
-            class _RecordingRegistry:
-                """The live registry, noting each connector the DSAR opens so
-                its erasure notes (F6) can be recorded afterwards."""
-
-                def open(self, store_id: str):
-                    conn = reg().open(store_id)
-                    opened[store_id] = conn
-                    return conn
-
-                def __getattr__(self, name: str):
-                    return getattr(reg(), name)
-
+            # Each store's erasure records its own entries and sealed receipt
+            # under this DSAR's id, connector notes (F6) included.
             try:
-                execute_dsar(dsar, _RecordingRegistry(), store_ids=req.store_ids,
-                             verify=req.verify)
+                execute_dsar(dsar, reg(), erasure_record=DeploymentErasureRecord(log, hist),
+                             actor=actor, store_ids=req.store_ids, verify=req.verify,
+                             audit_details={"created_by": creator,
+                                            "execution_mode": execution_mode,
+                                            "separation_of_duties": _separation.mode,
+                                            "actor_source": principal.source})
             except ExecutionError as e:
                 log.append(actor, "dsar_execution_refused", dsar_id, {"reason": str(e)})
                 raise HTTPException(status_code=409, detail=str(e)) from e
             hist.save_dsar(dsar)
-            connector_notes = {sid: n for sid, c in sorted(opened.items())
-                               if (n := _connector_erasure_notes(c))}
             _log_done(actor, "dsar_executed", dsar_id,
                       {"deleted": dsar.total_chunks_deleted,
                        "status": dsar.status, "created_by": creator,
                        "execution_mode": execution_mode,
                        "separation_of_duties": _separation.mode,
-                       "actor_source": principal.source,
-                       **({"connector_notes": connector_notes} if connector_notes else {})},
+                       "actor_source": principal.source},
                       completed=(f"the request was executed "
                                  f"({dsar.total_chunks_deleted} chunk(s) deleted)"))
             return dsar.evidence_bundle()

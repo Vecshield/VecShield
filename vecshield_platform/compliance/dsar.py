@@ -21,12 +21,12 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 
 from vecshield_platform.compliance.erasure import (
+    CompletionNotRecorded,
     ErasureExecution,
+    ErasureRecord,
     ErasureReport,
+    erase_subject,
     erasure_impact,
-    execute_erasure,
-    plan_erasure,
-    verify_erasure,
 )
 from vecshield_platform.connectors.base import UnsupportedCapability
 
@@ -42,6 +42,9 @@ class DSARStoreResult:
     impact: Optional[ErasureReport] = None
     execution: Optional[ErasureExecution] = None
     error: Optional[str] = None
+    #: Hash of the latest erasure receipt sealed in the audit log for this
+    #: store; None when none was (nothing deleted, or no deployment).
+    receipt_hash: Optional[str] = None
 
     @property
     def chunks_found(self) -> int:
@@ -74,6 +77,7 @@ class DSARStoreResult:
             "verified": self.verified,
             "impact": self.impact.to_dict() if self.impact else None,
             "execution": self.execution.to_dict() if self.execution else None,
+            "receipt_hash": self.receipt_hash,
         }
 
     @classmethod
@@ -86,6 +90,7 @@ class DSARStoreResult:
             impact=ErasureReport.from_dict(impact) if impact else None,
             execution=ErasureExecution.from_dict(execution) if execution else None,
             error=d.get("error"),
+            receipt_hash=d.get("receipt_hash"),
         )
 
 
@@ -285,16 +290,26 @@ def execute_dsar(
     dsar: DSARRecord,
     registry,
     *,
+    erasure_record: ErasureRecord,
+    actor: str,
     store_ids: Optional[list[str]] = None,
     verify: bool = True,
-    skip_stores_without_matches: bool = True,
+    audit_details: Optional[dict] = None,
 ) -> DSARRecord:
-    """Execute deletions across all stores that have matching chunks.
+    """Erase the subject from every store where the scan found them.
+
+    Each store's erasure goes through ``erase_subject`` with the scan's impact
+    report, so exactly the reviewed matches are deleted, and each records into
+    ``erasure_record`` under this DSAR's id: one sealed receipt per store, and
+    the subject's index rows for that store forgotten once it verifies.
 
     Refused with ``execution.SafeModeRefused`` while safe mode is on, before
-    any store is opened. Requires dsar.status == 'scanned'.  Stores that don't support
-    delete_chunks() are skipped with an error note — their backing
-    stores should be targeted directly (e.g. Bedrock → OpenSearch).
+    any store is opened. Requires dsar.status == 'scanned' (or a partly
+    failed or awaiting-verification request). Stores whose deletion was
+    acknowledged but not verified are verified, not erased again. A store that
+    fails records its error and the others still run. Stores that don't support
+    delete_chunks() get an error note: their backing stores should be targeted
+    directly (e.g. Bedrock → OpenSearch).
     """
     # Safe mode binds every caller, administrators included: it is a
     # deployment switch, and a DSAR execution deletes customer data.
@@ -317,28 +332,38 @@ def execute_dsar(
         if not result.impact.coverage_complete:
             result.error = "Discovery coverage is incomplete or unknown; re-scan before executing."
             continue
-        if skip_stores_without_matches and result.chunks_found == 0:
+        if result.chunks_found == 0:
             continue
         if result.verified:
+            continue
+        # Acknowledged deletions awaiting verification must not be repeated.
+        awaiting = bool(result.execution and result.execution.ok
+                        and not result.execution.verification)
+        if awaiting and not verify:
+            result.error = None
             continue
         try:
             conn = registry.open(store_id)
             with conn:
-                if result.execution and result.execution.ok and not result.execution.verification:
-                    # Acknowledged deletions awaiting verification must not be repeated.
-                    if verify:
-                        result.execution.verification = verify_erasure(
-                            conn, dsar.subject, expected_deleted=result.execution.total_deleted,
-                            collections=result.impact.requested_collections,
-                            required_collections=list(result.impact.collection_sizes),
-                        )
-                else:
-                    plan = plan_erasure(result.impact)
-                    result.execution = execute_erasure(conn, plan, verify=verify)
-                if not result.execution.ok:
-                    result.error = "Deletion or verification failed; inspect execution evidence."
-                else:
-                    result.error = None
+                outcome = erase_subject(
+                    conn, dsar.subject, store=store_id, record=erasure_record,
+                    actor=actor, verify=verify, audit_details=audit_details,
+                    dsar_id=dsar.id, report=result.impact,
+                    previous=result.execution if awaiting else None)
+            result.execution = outcome.execution
+            if outcome.receipt and erasure_record.sealed:
+                # Only a sealed receipt can be looked up by its hash later.
+                result.receipt_hash = outcome.receipt["receipt_hash"]
+            if result.execution is not None and not result.execution.ok:
+                result.error = "Deletion or verification failed; inspect execution evidence."
+            else:
+                result.error = None
+        except CompletionNotRecorded as e:
+            # The deletion happened; only its record is missing. Keep the
+            # execution so the request does not read as never attempted.
+            if e.execution is not None:
+                result.execution = e.execution
+            result.error = str(e)
         except UnsupportedCapability as e:
             result.error = f"store does not support deletion: {e}"
         except Exception as e:
