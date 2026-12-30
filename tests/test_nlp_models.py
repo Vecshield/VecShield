@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import zipfile
+from pathlib import Path
 
 import pytest
 from click.testing import CliRunner
@@ -56,6 +57,21 @@ def test_hftrf_uses_spacy_transformers_and_trf_uses_curated():
     assert any(r.startswith("spacy-curated-transformers")
                for r in CATALOG["en_core_web_trf"].requires)
     assert len({spec.sha256 for spec in CATALOG.values()}) == len(CATALOG)
+
+
+def test_transformer_extras_match_the_offline_model_runtime():
+    from packaging.requirements import Requirement
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib  # pytest dependency on Python 3.10
+
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    extras = tomllib.loads(project.read_text(encoding="utf-8"))["project"]["optional-dependencies"]
+    required = {Requirement(req) for req in CATALOG["en_core_web_trf"].requires}
+    for name in ("nlp-trf", "nlp-transformer"):
+        assert required <= {Requirement(req) for req in extras[name]}
 
 
 # --------------------------------------------------------------------------
