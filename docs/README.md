@@ -82,6 +82,7 @@ result is not a compliance determination.**
 | [ADR 0004](adr/0004-totp-mfa.md) | Two-step sign-in (TOTP) for local accounts. |
 | [ADR 0005](adr/0005-layered-injection-detection.md) | Layered injection detection, with an optional pinned classifier. |
 | [ADR 0006](adr/0006-erasure-scope-and-receipts.md) | An erasure covers one store, and so does forgetting. |
+| [ADR 0007](adr/0007-retrieval-role-isolation.md) | How PostgreSQL row security affects the tenant isolation check. |
 | [Brand](brand/README.md) | The mark, the palette, and the rules the console's tests enforce. |
 
 ## Contributing

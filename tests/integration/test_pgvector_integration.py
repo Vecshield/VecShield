@@ -168,6 +168,19 @@ def test_access_model_judges_the_declared_retrieval_role_as_a_plain_auditor(pg_d
         conn.close()
 
 
+def test_tenant_policy_for_the_retrieval_role_still_needs_session_review(pg_dsn):
+    from vecshield_platform.access import probe_isolation
+
+    with PgVectorConnector(dsn=pg_dsn, tables=["docs"], retrieval_role="rag_reader") as conn:
+        job = probe_isolation(conn, "docs", tenant_field="tenant_id")
+        [outcome] = job.stats["check_outcomes"]
+        rls = outcome["coverage"]["row_security"]
+        assert rls["enforced"] and rls["requires_review"], rls
+        assert rls["policies"] == [{"policy": "tenant", "permissive": True}]
+        assert outcome["outcome"] == "inconclusive"
+        assert outcome["coverage"]["complete"] is False
+
+
 def test_a_retrieval_role_that_can_write_fails_access_grants(pg_dsn):
     from vecshield_platform.access.grants import assess_access_grants
 

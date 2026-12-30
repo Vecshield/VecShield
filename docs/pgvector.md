@@ -252,30 +252,26 @@ therefore leaves out the auditing role itself.
 
 ## Row-level security and tenant isolation
 
-When several tenants share a table, the isolation probe reports a HIGH
-"convention-only" finding: any query that omits the tenant filter returns
-other tenants' chunks. That is not so when row-level security confines the
-application's role. Then the database applies the tenant condition to every
-query the role runs.
+For a shared table, set `--retrieval-role` to the role the application uses.
+VecShield checks which SELECT or ALL policies PostgreSQL applies to that
+role. The auditor can have different permissions.
 
-VecShield treats the table as confined when all of the following hold for the
-declared retrieval role (`--retrieval-role`):
+The default HIGH finding for a shared table becomes a LOW policy review
+when all of these conditions hold.
 
-- row security is on for the table;
-- the role is not a superuser and has no BYPASSRLS, directly or through
-  membership;
-- the role does not own the table, unless `FORCE ROW LEVEL SECURITY` is set;
-- at least one permissive `SELECT` or `ALL` policy reaches the role;
-- none of those policies is `USING (true)`;
-- every one of those policies names the tenant field. Permissive policies are
-  OR-ed, so a single one that ignores the tenant opens every row.
+- Row security is on. The role has no superuser or BYPASSRLS membership.
+  An owner or member of the owning role needs FORCE ROW LEVEL SECURITY.
+- At least one permissive policy applies. Every such policy compares the
+  tenant column or a qualified JSON key to the same value. PostgreSQL combines
+  permissive policies with OR, so a single broader policy matters.
+- VecShield recognises a simple equality to `CURRENT_USER` or to a session
+  setting such as `tenant_id = current_setting('app.tenant', true)`.
 
-The HIGH finding is then replaced by a LOW one. It lists the policies and
-their expressions for review. VecShield checks whom a policy binds, not what
-its expression computes: `tenant_id = tenant_id` names the field and confines
-nothing. It also does not check how the application sets the value the policy
-compares against. Without a declared retrieval role, isolation stays
-convention-only.
+The filter sweep still runs. A leak still fails. A session setting leaves
+the result inconclusive until a reviewer checks how the application derives
+and protects the tenant value. Unrecognised expressions, inaccessible policies
+and an unspecified role keep the HIGH finding. Review policy SQL in the
+database. Reports include policy names and omit SQL literals.
 
 ## Compliance mapping
 

@@ -830,7 +830,7 @@ def test_the_catalog_query_asks_which_policies_reach_the_connecting_role():
     assert "p.polpermissive AND" in sql and "NOT p.polpermissive AND" in sql
     assert "pg_get_expr(p.polqual, p.polrelid) = 'true'" in sql
     assert "IS DISTINCT FROM 'true'" in sql
-    assert "0 = ANY(p.polroles)" in sql and "pg_has_role(current_user" in sql
+    assert "0 = ANY(p.polroles)" in sql and "pg_has_role(current_user, pr.r, 'USAGE')" in sql
     assert "p.polcmd IN ('r', '*')" in sql
 
 
@@ -935,13 +935,13 @@ def test_an_unusual_key_type_falls_back_to_text_comparison():
 _READER = ("rag_reader", False, False, False, True, [], [])
 
 
-def _rls_conn(role=_READER, rel=(True, False, "app_owner"),
+def _rls_conn(role=_READER, rel=(True, False, False),
               policies=(("tenant_read", True,
                          "(tenant_id = (current_setting('app.tenant_id'::text))::uuid)"),)):
     conn = _docs_conn()
     conn.static += [
         ("WHERE r.rolname = %s", [role] if role is not None else []),
-        ("pg_get_userbyid(c.relowner)", [rel] if rel is not None else []),
+        ("pg_has_role(%s::name, c.relowner, 'MEMBER')", [rel] if rel is not None else []),
         ("pg_get_expr(p.polqual, p.polrelid) FROM pg_policy",
          policies if isinstance(policies, BaseException) else list(policies)),
     ]
@@ -950,21 +950,24 @@ def _rls_conn(role=_READER, rel=(True, False, "app_owner"),
     return c, conn
 
 
-def test_row_security_naming_the_tenant_field_confines_the_retrieval_role():
+def test_row_security_checks_the_tenant_expression_for_the_retrieval_role():
     c, conn = _rls_conn()
     out = c.row_security_isolation("docs", "tenant_id")
     assert out["enforced"] is True and out["principal"] == "rag_reader"
+    assert out["requires_review"] is True
+    assert "current_setting" not in json.dumps(out)
     assert out["policies"][0]["policy"] == "tenant_read"
     [(sql, params)] = [(s, p) for s, p, _n in conn.calls
                        if "p.polpermissive, pg_get_expr" in s]
     assert params == ["public", "docs", "rag_reader"]
-    assert "p.polcmd IN ('r', '*')" in sql and "pg_has_role(%s, pr.r, 'MEMBER')" in sql
+    assert "p.polcmd IN ('r', '*')" in sql and "pg_has_role(%s::name, pr.r, 'USAGE')" in sql
 
 
 def test_a_json_tenant_key_is_matched_in_the_policy_expression():
     c, _ = _rls_conn(policies=[("t", True, "((cmetadata ->> 'tenant_id'::text) = "
                                            "current_setting('app.tenant'::text))")])
     assert c.row_security_isolation("docs", "cmetadata.tenant_id")["enforced"] is True
+    assert c.row_security_isolation("docs", "other.tenant_id")["enforced"] is False
 
 
 @pytest.mark.parametrize("kwargs, reason", [
@@ -972,13 +975,15 @@ def test_a_json_tenant_key_is_matched_in_the_policy_expression():
     ({"role": ("rag_reader", True, False, False, True, [], [])}, "superuser"),
     ({"role": ("rag_reader", False, True, False, True, [], [])}, "BYPASSRLS"),
     ({"role": ("rag_reader", False, False, False, True, [], ["admins"])}, "BYPASSRLS"),
-    ({"rel": (False, False, "app_owner")}, "row security is off"),
-    ({"rel": (True, False, "rag_reader")}, "owns the table"),
-    ({"policies": [("tenant_read", True, "(tenant_id = x)"), ("all", True, "true")]},
+    ({"rel": (False, False, False)}, "row security is off"),
+    ({"rel": (True, False, True)}, "owns the table"),
+    ({"policies": [("tenant_read", True, "(tenant_id = CURRENT_USER)"), ("all", True, "true")]},
      "admits every row"),
-    ({"policies": [("tenant_read", True, "(tenant_id = x)"),
-                   ("mine", True, "(owner_id = x)")]}, "does not name"),
-    ({"policies": [("tenant_read", True, "(my_tenant_id = x)")]}, "does not name"),
+    ({"policies": [("tenant_read", True, "(tenant_id = CURRENT_USER)"),
+                   ("mine", True, "(owner_id = CURRENT_USER)")]}, "no recognised equality"),
+    ({"policies": [("t", True, "(tenant_id = CURRENT_USER)"),
+                   ("t2", True, "(tenant_id = current_setting('app.tenant'::text))")]},
+     "different tenant values"),
     ({"policies": [("narrow", False, "(tenant_id = x)")]}, "no permissive policy"),
 ])
 def test_row_security_that_does_not_confine_the_role_says_why(kwargs, reason):
@@ -988,8 +993,22 @@ def test_row_security_that_does_not_confine_the_role_says_why(kwargs, reason):
 
 
 def test_an_owner_bound_by_force_row_security_is_confined():
-    c, _ = _rls_conn(rel=(True, True, "rag_reader"))
-    assert c.row_security_isolation("docs", "tenant_id")["enforced"] is True
+    c, _ = _rls_conn(rel=(True, True, True), policies=[("t", True, "(tenant_id = CURRENT_USER)")])
+    out = c.row_security_isolation("docs", "tenant_id")
+    assert out["enforced"] is True and out["requires_review"] is False
+
+
+@pytest.mark.parametrize("using", [
+    "(tenant_id = tenant_id)", "(my_tenant_id = CURRENT_USER)",
+    "(tenant_id IS NOT NULL)", "((tenant_id = CURRENT_USER) OR true)",
+    "(owner_id = current_setting('app.tenant_id'::text))",
+    "(tenant_id = 'private-literal'::text)", None,
+])
+def test_field_mentions_are_insufficient_and_policy_literals_stay_private(using):
+    c, _ = _rls_conn(policies=[("t", True, using)])
+    out = c.row_security_isolation("docs", "tenant_id")
+    assert not out["enforced"]
+    assert "private-literal" not in json.dumps(out)
 
 
 def test_row_security_without_a_declared_role_is_unknown():

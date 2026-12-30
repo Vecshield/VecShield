@@ -1525,8 +1525,8 @@ class RlsStore(FakeStore):
 
 
 _CONFINED = {"enforced": True, "mechanism": "row_level_security", "principal": "rag_reader",
-             "policies": [{"policy": "tenant_read", "permissive": True,
-                           "using": "(tenant_id = current_setting('app.tenant'))"}],
+             "policies": [{"policy": "tenant_read", "permissive": True}],
+             "requires_review": False,
              "reason": "row security binds 'rag_reader'"}
 
 
@@ -1544,6 +1544,16 @@ def test_row_security_that_confines_the_role_replaces_convention_only():
     assert out["coverage"]["row_security"]["enforced"] is True
     assert "row-level security confines the retrieval role 'rag_reader'" in out["reason"]
     assert "depends on every query" not in out["reason"]
+
+
+def test_session_tenant_still_requires_review_after_a_complete_filter_sweep():
+    store = RlsStore(tenant_chunks(THREE), {**_CONFINED, "requires_review": True})
+    job = probe_isolation(store, "shared", tenant_field="tenant_id")
+    out = outcome_of(job)
+    assert out["coverage"]["filter_enforcement"] == "verified"
+    assert out["outcome"] == "inconclusive" and out["coverage"]["complete"] is False
+    assert "session setting needs review" in out["reason"]
+    assert sev(job, Severity.LOW) and not sev(job, Severity.HIGH)
 
 
 @pytest.mark.parametrize("rls", [

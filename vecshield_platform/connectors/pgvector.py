@@ -146,10 +146,11 @@ VECTOR_TABLE_PREDICATE = (
 )
 
 #: A row-security policy on table ``c`` that reaches the connecting role:
-#: granted to PUBLIC (role 0) or to a role it is a member of, for SELECT or ALL.
+#: granted to PUBLIC (role 0) or immediately inherited, for SELECT or ALL.
+#: MEMBER alone includes grants that require a separate SET ROLE.
 _POLICY_FOR_ME = ("p.polrelid = c.oid AND p.polcmd IN ('r', '*') AND "
                   "(0 = ANY(p.polroles) OR EXISTS (SELECT 1 FROM unnest(p.polroles) AS pr(r) "
-                  "WHERE pr.r <> 0 AND pg_has_role(current_user, pr.r, 'MEMBER')))")
+                  "WHERE pr.r <> 0 AND pg_has_role(current_user, pr.r, 'USAGE')))")
 
 #: True when row security on ``c`` hides no row from the connecting role: a
 #: permissive ``USING (true)`` policy reaches it and no restrictive policy that
@@ -292,6 +293,33 @@ def _primary_vector(columns: list[dict[str, Any]]) -> dict[str, Any]:
     return columns[0]
 
 
+def _tenant_policy_binding(using: str, field: str) -> Optional[str]:
+    """Recognise only simple equalities in pg_get_expr's output.
+
+    The value is used to compare permissive policies locally. Neither this
+    value nor arbitrary policy SQL (which can include literals) is evidence
+    to persist in an audit.
+    """
+    column, _, key = field.partition(".")
+    if not re.fullmatch(r"[a-z_][a-z0-9_]*", column):
+        return None
+    lhs = column
+    if key:
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", key):
+            return None
+        lhs = f"({column} ->> '{key}'::text)"
+    prefix = f"({lhs} = "
+    if not using.startswith(prefix) or not using.endswith(")"):
+        return None
+    rhs = using[len(prefix):-1]
+    if rhs in ("CURRENT_USER", "(CURRENT_USER)::text"):
+        return "CURRENT_USER"
+    setting = r"current_setting\('[a-zA-Z_][a-zA-Z0-9_.]*'::text(?:, true)?\)"
+    if re.fullmatch(rf"{setting}|\({setting}\)::(?:uuid|integer|bigint)", rhs):
+        return rhs
+    return None
+
+
 class PgVectorConnector(Connector):
     kind = "pgvector"
 
@@ -299,7 +327,7 @@ class PgVectorConnector(Connector):
         return {"query", "delete", "transport_introspection",
                 "tls_enforcement_introspection", "session_auth_introspection",
                 "access_introspection", "at_rest_introspection", "ann_iterative_scan",
-            "row_security_isolation"}
+                "row_security_isolation"}
 
     def __init__(
         self,
@@ -554,13 +582,9 @@ class PgVectorConnector(Connector):
         * row security is on for the table, and binds the role: it is not a
           superuser or BYPASSRLS (directly or by membership), and it does not
           own the table unless FORCE ROW LEVEL SECURITY is set;
-        * at least one permissive SELECT (or ALL) policy reaches the role,
-          none of them is ``USING (true)``, and every one names the tenant
-          field (the column, or the json key for ``<column>.<key>``).
-
-        Permissive policies are OR-ed, so one that ignores the tenant would
-        undo the rest. The expressions are returned for review, never judged:
-        ``tenant_id = tenant_id`` names the field and confines nothing.
+        * every applicable permissive SELECT or ALL policy compares the
+          tenant field to the same identity or session setting. A setting
+          still needs review because the application chooses its value.
         """
         role = getattr(self, "_retrieval_role", None)
         out: dict[str, Any] = {"enforced": False, "mechanism": "row_level_security",
@@ -573,7 +597,6 @@ class PgVectorConnector(Connector):
         if not role:
             return no("no retrieval role is declared, so whom row security binds is unknown")
         self._layout_for(collection)  # an unknown collection raises ConnectorNotFound
-        table = collection
         try:
             facts = self._role_facts(role)
             if facts is None:
@@ -586,42 +609,46 @@ class PgVectorConnector(Connector):
                 return no(f"'{role}' bypasses row security (BYPASSRLS)")
             rel = self._read(
                 "SELECT c.relrowsecurity, c.relforcerowsecurity, "
-                "pg_get_userbyid(c.relowner) FROM pg_class c "
+                "pg_has_role(%s::name, c.relowner, 'MEMBER') FROM pg_class c "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = %s AND c.relname = %s", (self._schema, table), one=True)
+                "WHERE n.nspname = %s AND c.relname = %s",
+                (role, self._schema, collection), one=True)
             if not rel or not rel[0]:
                 return no("row security is off for this table")
-            if rel[2] == role and not rel[1]:
-                return no(f"'{role}' owns the table and FORCE ROW LEVEL SECURITY is off, so "
-                          "its policies do not apply to it")
+            if rel[2] and not rel[1]:
+                return no(f"'{role}' owns the table or belongs to the owner role "
+                          "and FORCE ROW LEVEL SECURITY is off")
             rows = self._read(
                 "SELECT p.polname, p.polpermissive, pg_get_expr(p.polqual, p.polrelid) "
                 "FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid "
                 "JOIN pg_namespace n ON n.oid = c.relnamespace "
                 "WHERE n.nspname = %s AND c.relname = %s AND p.polcmd IN ('r', '*') "
                 "AND (0 = ANY(p.polroles) OR EXISTS (SELECT 1 FROM unnest(p.polroles) "
-                "AS pr(r) WHERE pr.r <> 0 AND pg_has_role(%s, pr.r, 'MEMBER'))) "
-                "ORDER BY p.polname", (self._schema, table, role))
+                "AS pr(r) WHERE pr.r <> 0 AND pg_has_role(%s::name, pr.r, 'USAGE'))) "
+                "ORDER BY p.polname", (self._schema, collection, role))
         except Exception as exc:  # noqa: BLE001 - unknown, never enforced
             return no(f"the policies could not be read ({type(exc).__name__})")
-        out["policies"] = [{"policy": str(name), "permissive": bool(permissive),
-                            "using": using} for name, permissive, using in rows]
-        permissive = [p for p in out["policies"] if p["permissive"]]
+        out["policies"] = [{"policy": str(name), "permissive": bool(permissive)}
+                           for name, permissive, _ in rows]
+        permissive = [(name, using) for name, allow, using in rows if allow]
         if not permissive:
-            return no(f"no permissive policy reaches '{role}', so it reads no rows at all")
-        field = tenant_field.rsplit(".", 1)[-1]
-        named = re.compile(rf"(?<![\w]){re.escape(field)}(?![\w])")
-        for p in permissive:
-            using = (p["using"] or "").strip()
-            if using.lower() in ("", "true"):
-                return no(f"policy '{p['policy']}' admits every row to '{role}'")
-            if not named.search(using):
-                return no(f"policy '{p['policy']}' does not name the tenant field "
-                          f"'{tenant_field}', and permissive policies are OR-ed")
+            return no(f"no permissive policy reaches '{role}'")
+        # Permissive policies are OR-ed. Two different equality predicates
+        # could admit two different tenants.
+        binding = None
+        for name, using in permissive:
+            if not using or using == "true":
+                return no(f"policy '{name}' admits every row to '{role}'")
+            candidate = _tenant_policy_binding(using, tenant_field)
+            if candidate is None:
+                return no(f"policy '{name}' has no recognised equality for '{tenant_field}'")
+            if binding is not None and candidate != binding:
+                return no("permissive policies use different tenant values")
+            binding = candidate
         out["enforced"] = True
-        out["reason"] = (f"row security binds '{role}' on this table through "
-                         f"{len(permissive)} permissive polic"
-                         f"{'y' if len(permissive) == 1 else 'ies'} naming '{tenant_field}'")
+        out["requires_review"] = binding != "CURRENT_USER"
+        source = "a session setting" if out["requires_review"] else "CURRENT_USER"
+        out["reason"] = f"row security for '{role}' compares '{tenant_field}' to {source}"
         return out
 
     def ann_index_info(self, collection: str) -> dict[str, Any]:

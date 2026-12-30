@@ -635,15 +635,12 @@ class Connector(ABC):
         raise UnsupportedCapability(f"{self.kind} does not support access_model()")
 
     def row_security_isolation(self, collection: str, tenant_field: str) -> dict[str, Any]:
-        """Whether the store itself confines the retrieval principal to one tenant.
+        """Report store-enforced tenant predicates for the retrieval principal.
 
         ``{"enforced": bool, "mechanism": str, "principal": str|None,
-        "policies": list, "reason": str}``. ``enforced`` is True only when the
-        store's own access control (PostgreSQL row-level security) binds the
-        declared retrieval principal on this collection with policies that
-        reference ``tenant_field``; then a query that omits the tenant filter
-        is still confined, and isolation is not convention-only. The policy
-        expressions themselves are reported, not evaluated.
+        "policies": list, "reason": str, "requires_review": bool}``.
+        An enforced predicate with an unverified tenant source requires
+        review. Report policy names only, since SQL can contain private data.
         """
         raise UnsupportedCapability(f"{self.kind} does not support row_security_isolation()")
 

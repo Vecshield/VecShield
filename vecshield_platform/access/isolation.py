@@ -22,10 +22,9 @@ reports the second as a structural fact:
   5. one unfiltered query, recording what a query without the filter returns.
      When two or more tenants share the collection, isolation is convention-only
      by construction (HIGH), unless the store itself confines the application's
-     retrieval principal to a tenant (PostgreSQL row-level security naming the
-     tenant field, ``row_security_isolation``). Then a query that omits the
-     filter is still confined; the policies are reported for review (LOW)
-     because their expressions are not evaluated
+     retrieval principal to a tenant (``row_security_isolation``). In that case
+     the policies are reported for review (LOW). An unverified session
+     setting leaves the result inconclusive.
 
 Why the sweep proves filter enforcement for the stored corpus
 --------------------------------------------------------------
@@ -544,7 +543,9 @@ def probe_isolation(
         job.add(_imprecise_float_finding(store, collection, tenant_field, unexplained,
                                          tenant_value))
     row_security = _row_security(connector, collection, tenant_field) if shared else {}
-    if shared and row_security.get("enforced"):
+    confined_by = row_security.get("principal") if row_security.get("enforced") is True else None
+    review = bool(confined_by and row_security.get("requires_review") is not False)
+    if confined_by:
         job.add(_row_security_finding(store, collection, sharing, tenant_field,
                                       row_security))
     elif shared:
@@ -558,7 +559,7 @@ def probe_isolation(
 
     complete = (not capped and not short_read and not query_errors
                 and enforcement == "verified" and canary == "passed"
-                and not census.no_vector and not changed)
+                and not census.no_vector and not changed and not review)
     failed = any(f.severity.rank >= Severity.HIGH.rank for f in job.findings)
     outcome = "failed" if failed else "passed" if complete else "inconclusive"
     reason = _reason(
@@ -569,7 +570,7 @@ def probe_isolation(
         capped=capped, sweep=sweep, no_vector=census.no_vector, complete=complete,
         budget=limits.query_budget, ambiguous=ambiguous,
         collision=bool(numeric["collision"]), imprecise=unexplained,
-        confined_by=row_security.get("principal") if row_security.get("enforced") else None)
+        confined_by=confined_by, review=review)
     if query_errors:
         stages = ", ".join(sorted({e["stage"].replace("_", " ") for e in query_errors}))
         reason = (f"A {stages} query failed ({query_errors[0]['error_type']}), so the "
@@ -1132,7 +1133,7 @@ def _queries(count: int) -> str:
 def _reason(*, tenants, scanned, canary, canary_ids, leaking, leaked, verified, unqueried,
             short, per_tenant, shared, untagged, field_name, cap_clause, cap, capped,
             sweep, no_vector, complete, budget, ambiguous=False,
-            collision=False, imprecise=(), confined_by=None) -> str:
+            collision=False, imprecise=(), confined_by=None, review=False) -> str:
     total = len(tenants)
     bleeds = sum(len(ids) for ids in leaked.values())
     cap_tail = cap_clause
@@ -1157,6 +1158,8 @@ def _reason(*, tenants, scanned, canary, canary_ids, leaking, leaked, verified, 
                 f"{_n(total, 'tenant')}, {_queries(sweep['queries'])}, 0 bleeds")
     else:
         gaps = []
+        if review:
+            gaps.append("the application's tenant session setting needs review")
         if sweep["method"] == "sampled":
             gaps.append(f"the cross-tenant sweep needs {sweep['pairs_total']:,} queries and "
                         f"the configured budget ({QUERY_BUDGET_ENV}) is {budget:,}, so "
@@ -1203,7 +1206,9 @@ def _reason(*, tenants, scanned, canary, canary_ids, leaking, leaked, verified, 
         if verified and len(verified) < total:
             main += f" (enforcement verified for {len(verified)} of {_n(total, 'tenant')})"
     tail = []
-    if shared and canary != "failed" and not leaking and confined_by:
+    if shared and canary != "failed" and not leaking and review:
+        tail.append(f"row-level security applies a tenant predicate to '{confined_by}'")
+    elif shared and canary != "failed" and not leaking and confined_by:
         tail.append(f"{_n(shared, 'tenant')} share this collection, and row-level "
                     f"security confines the retrieval role '{confined_by}' to one tenant")
     elif shared and canary != "failed" and not leaking:
@@ -1562,11 +1567,12 @@ def _convention_only_finding(store, collection, tenants, enforcement, verified,
 
 
 def _row_security_finding(store, collection, tenants, field_name, rls: dict) -> Finding:
-    """LOW: the store confines the retrieval role; the policies are not evaluated."""
+    """LOW: identify the policies to review without copying their SQL."""
     count = len(tenants)
     principal = rls.get("principal")
     policies = rls.get("policies") or []
-    names = ", ".join(f"'{p['policy']}'" for p in policies if p.get("permissive"))
+    names = ", ".join(f"'{p['policy']}'" for p in policies[:20] if p.get("permissive"))
+    source = "a session setting" if rls.get("requires_review") is not False else "CURRENT_USER"
     return Finding(
         id=f"find-{uuid.uuid4().hex[:10]}",
         title=f"Tenant isolation in '{collection}' rests on row-level security policies",
@@ -1574,11 +1580,8 @@ def _row_security_finding(store, collection, tenants, field_name, rls: dict) -> 
         collection=collection,
         description=(
             f"{count:,} tenants share one collection. Row-level security binds the "
-            f"retrieval role '{principal}' through {names}, which name "
-            f"'{field_name}', so a query that omits the tenant filter is still confined "
-            "by the database rather than by every query carrying the filter. VecShield "
-            "checked whom the policies bind, not what their expressions compute or how "
-            "the application sets the tenant they compare against."),
+            f"retrieval role '{principal}' through {names}. The database compares "
+            f"'{field_name}' with {source} even when the query omits a tenant filter."),
         evidence={"tenants": tenants[:MAX_LISTED_TENANTS], "tenant_count": count,
                   "mechanism": rls.get("mechanism"), "principal": principal,
                   "policies": policies[:20], "reason": rls.get("reason")},
