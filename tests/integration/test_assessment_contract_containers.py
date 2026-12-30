@@ -29,6 +29,7 @@ from assessment_contract import (  # noqa: E402
     PLANTED,
     assert_capped,
     assert_contract,
+    incomplete_checks,
     scenario,
 )
 from vecshield_platform.api import create_app  # noqa: E402
@@ -102,24 +103,31 @@ def pg_client(pg_dsn, tmp_path_factory):
 PGVECTOR_OUTCOMES = {
     "authentication": "passed",       # scram-sha-256
     "server_hardening": "failed",     # listens on '*' with ssl off
+    "at_rest_encryption": "unsupported",
     # No row security: filters hold only when every caller supplies one.
     ("tenant_isolation", CLEAN): ("failed", "inconclusive"),
     ("tenant_isolation", PLANTED): ("failed", "inconclusive"),
 }
 
+# The connector can inspect EDB TDE and pg_tde. The stock image has neither,
+# so storage encryption must remain an explicit gap in both audit modes.
+PGVECTOR_GAPS = frozenset({"at_rest_encryption"})
+
 
 def test_pgvector_meets_the_contract(pg_client):
     audit = _audit(pg_client, "contract-pg")
+    assert PGVECTOR_GAPS <= incomplete_checks(audit)
     assert_contract(audit, store_outcomes=PGVECTOR_OUTCOMES, store_incomplete=None,
-                    strict=False)
+                    allowed_unsupported=PGVECTOR_GAPS, strict=False)
 
 
 def test_a_capped_pgvector_run_never_passes(pg_client):
-    assert_capped(_audit(pg_client, "contract-pg", max_chunks_per_collection=50),
-                  limit=50)
+    audit = _audit(pg_client, "contract-pg", max_chunks_per_collection=50)
+    assert PGVECTOR_GAPS <= incomplete_checks(audit)
+    assert_capped(audit, limit=50, allowed_unsupported=PGVECTOR_GAPS)
 
 
-def test_pgvector_erasure_deletes_and_verifies(pg_dsn):
+def test_pgvector_erasure_deletes_and_verifies(pg_dsn, allow_container_erasure):
     """A real delete in Postgres: the subject's chunk is gone and stays gone."""
     from vecshield_platform.compliance import erasure_impact, execute_erasure, plan_erasure
     from vecshield_platform.connectors.pgvector import PgVectorConnector

@@ -221,8 +221,11 @@ def test_a_role_without_grants_leaves_the_hba_rules_unevaluated(pg_dsn):
 
 
 def test_an_hnsw_index_sets_the_operator_and_iterative_scans_run_read_only(pg_dsn):
-    conn = PgVectorConnector(dsn=pg_dsn)
+    # Make the transaction's override observable even on pgvector 1.0+,
+    # where strict_order is already the default for HNSW.
+    conn = PgVectorConnector(dsn=pg_dsn + " options='-c hnsw.iterative_scan=off'")
     try:
+        assert conn.ann_index_info("ann_docs")["iterative_scan"] == "off"
         where = {"tenant_id": "small"}
         plain = conn.query("ann_docs", [0.5, 0.5, 0.5], top_k=50, where=where)
         iterative = conn.query_iterative("ann_docs", [0.5, 0.5, 0.5], top_k=50,
@@ -240,17 +243,24 @@ def test_an_hnsw_index_sets_the_operator_and_iterative_scans_run_read_only(pg_ds
         conn.close()
 
 
-def test_the_isolation_probe_reports_the_approximate_index(pg_dsn):
+@pytest.mark.parametrize("mode", ["off", "strict_order"])
+def test_the_isolation_probe_reports_the_approximate_index(pg_dsn, mode):
     from vecshield_platform.access import probe_isolation
 
-    conn = PgVectorConnector(dsn=pg_dsn, tables=["ann_docs"])
+    conn = PgVectorConnector(dsn=pg_dsn + f" options='-c hnsw.iterative_scan={mode}'",
+                             tables=["ann_docs"])
     try:
         job = probe_isolation(conn, "ann_docs", tenant_field="tenant_id")
         cov = job.stats["check_outcomes"][0]["coverage"]
         assert cov["ann_index"]["index_type"] == "hnsw"
+        assert cov["ann_index"]["iterative_scan"] == mode
         assert cov["filter_enforcement"] in ("verified", "partially_verified")
-        [low] = [f for f in job.findings if "approximate index" in f.title]
-        assert low.evidence["leaks_data"] is False
+        warnings = [f for f in job.findings if "approximate index" in f.title]
+        if mode == "off":
+            [low] = warnings
+            assert low.evidence["leaks_data"] is False
+        else:
+            assert not warnings
     finally:
         conn.close()
 

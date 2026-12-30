@@ -136,7 +136,7 @@ def test_capabilities_match_what_the_store_can_do(connector):
 
 # --- B3: erasure, verified three ways ----------------------------------------
 
-def test_erasure_is_verified_by_enumeration_id_reread_and_replay(connector):
+def test_erasure_is_verified_by_enumeration_id_reread_and_replay(connector, allow_container_erasure):
     report = erasure_impact(connector, _SUBJECT)
     assert report.chunks_to_delete == 2
     assert report.coverage_complete
@@ -156,7 +156,7 @@ def test_erasure_is_verified_by_enumeration_id_reread_and_replay(connector):
     assert remaining == {"2", "4"}
 
 
-def test_the_receipt_records_a_real_run(connector):
+def test_the_receipt_records_a_real_run(connector, allow_container_erasure):
     report = erasure_impact(connector, _SUBJECT)
     execution = execute_erasure(connector, plan_erasure(report))
     receipt = build_erasure_receipt(execution, store="qdrant-int", actor="tests",
@@ -170,7 +170,7 @@ def test_the_receipt_records_a_real_run(connector):
     assert len(receipt["receipt_hash"]) == 64
 
 
-def test_replay_probe_uses_the_stores_own_vector(connector):
+def test_replay_probe_uses_the_stores_own_vector(connector, allow_container_erasure):
     """No embedding model is involved: the probe is what qdrant already held."""
     report = erasure_impact(connector, _SUBJECT)
     doomed = plan_erasure(report).by_collection[_COLLECTION]

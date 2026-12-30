@@ -38,3 +38,9 @@ def _docker_reachable() -> bool:
 def docker_available() -> None:
     if not _docker_reachable():
         pytest.skip("Docker is not available; skipping integration tests.")
+
+
+@pytest.fixture
+def allow_container_erasure(monkeypatch, docker_available):
+    """Opt in to deletion only for tests that erase their own container data."""
+    monkeypatch.setenv("VECSHIELD_SAFE_MODE", "0")
